@@ -4735,7 +4735,8 @@ impl TargetSelection {
 #[derive(Clone)]
 pub struct BuildOpts {
     pub verbose: bool,
-    pub publish_cache: bool,
+    pub upload_cache: bool,
+    pub pending_uploads: Option<PathBuf>,
     pub release: bool,
     pub profile: Option<String>,
     /// Take every workspace member's units as roots instead of the
@@ -5202,7 +5203,8 @@ fn build_inner(
     raise_file_descriptor_limit()?;
     let BuildOpts {
         verbose,
-        publish_cache,
+        upload_cache,
+        pending_uploads,
         release,
         profile,
         workspace,
@@ -6347,11 +6349,15 @@ fn build_inner(
             force: force_tests,
         },
     };
-    if publish_cache {
+    if upload_cache {
         ctx.remote
             .as_ref()
-            .context("`corgi cache` requires [cache] in corgi.toml")?
+            .context("`--upload` requires [cache] in corgi.toml")?
             .validate_write_config()?;
+    } else if pending_uploads.is_some() {
+        ctx.remote
+            .as_ref()
+            .context("`--pending-uploads` requires [cache] in corgi.toml")?;
     }
     ctx.action_plans = compute_action_plans(&ctx)?;
     if ctx.remote.is_some() {
@@ -6364,38 +6370,80 @@ fn build_inner(
     report_stage_start = begin_report_stage(&recorder, "build");
     let results: Vec<OnceLock<UnitResult>> =
         (0..ctx.units.len()).map(|_| OnceLock::new()).collect();
-    let (sender, receiver) = std::sync::mpsc::channel::<usize>();
-    let receiver = Mutex::new(receiver);
+    #[derive(Default)]
+    struct PublishQueue {
+        entries: Vec<Arc<remote_cache::PublishEntry>>,
+        published: Vec<bool>,
+        next_index: usize,
+        published_count: usize,
+        errors: Vec<String>,
+        closed: bool,
+    }
+    let track_publications = upload_cache || pending_uploads.is_some();
+    let publish_queue = Mutex::new(PublishQueue::default());
+    let publish_cv = Condvar::new();
+    let publish_cancel = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let mut publishers = Vec::new();
-        if publish_cache {
-            for _ in 0..4 {
-                let receiver = &receiver;
-                let results = &results;
-                let ctx = &ctx;
-                publishers.push(scope.spawn(move || {
-                    let mut count = 0;
-                    let mut errors = Vec::new();
-                    loop {
-                        // Drop the receiver lock before doing network I/O.
-                        let next = { receiver.lock().unwrap().recv() };
-                        let Ok(index) = next else { break };
-                        match remote_cache::publish_one(ctx, results, index) {
-                            Ok(true) => count += 1,
-                            Ok(false) => {}
-                            Err(error) => errors.push(format!("{error:#}")),
+        if upload_cache {
+            let cache = ctx.remote.as_ref().expect("validated remote cache");
+            for _ in 0..crate::remote::PUT_CONCURRENCY {
+                let queue = &publish_queue;
+                let cv = &publish_cv;
+                let cancel = &publish_cancel;
+                let store = &ctx.store;
+                publishers.push(scope.spawn(move || loop {
+                    let (slot, entry) = {
+                        let mut guard = queue.lock().unwrap();
+                        while guard.next_index == guard.entries.len()
+                            && !guard.closed
+                            && !cancel.load(Ordering::Relaxed)
+                        {
+                            guard = cv.wait(guard).unwrap();
+                        }
+                        if cancel.load(Ordering::Relaxed)
+                            || (guard.closed && guard.next_index == guard.entries.len())
+                        {
+                            break;
+                        }
+                        let slot = guard.next_index;
+                        guard.next_index += 1;
+                        (slot, Arc::clone(&guard.entries[slot]))
+                    };
+                    match remote_cache::publish_entry(cache, store, &entry, cancel) {
+                        Ok(()) => {
+                            let mut guard = queue.lock().unwrap();
+                            guard.published[slot] = true;
+                            guard.published_count += 1;
+                        }
+                        Err(error) if crate::remote::is_cancelled(&error) => {}
+                        Err(error) => {
+                            queue.lock().unwrap().errors.push(format!("{error:#}"));
                         }
                     }
-                    (count, errors)
                 }));
             }
         }
-        let enqueue = |index: usize| {
-            sender.send(index).expect("publication workers stopped");
+        let enqueue = |index: usize| match remote_cache::prepare_publication(&ctx, &results, index)
+        {
+            Ok(Some(entry)) => {
+                let mut guard = publish_queue.lock().unwrap();
+                guard.entries.push(Arc::new(entry));
+                guard.published.push(false);
+                publish_cv.notify_one();
+            }
+            Ok(None) => {}
+            Err(error) => {
+                publish_queue
+                    .lock()
+                    .unwrap()
+                    .errors
+                    .push(format!("{error:#}"));
+            }
         };
         // Publication overlaps build, export, and test. Record its duration
         // without replacing the run's current outcome stage.
-        let publication_start = publish_cache.then(|| {
+        let publication_start = upload_cache.then(|| {
             let start_ns = recorder.elapsed_ns();
             recorder.update(|report| {
                 report.stages.insert(
@@ -6409,7 +6457,7 @@ fn build_inner(
             start_ns
         });
         let build_result = (|| -> Result<()> {
-            let scheduled = schedule(&ctx, &results, publish_cache.then_some(&enqueue));
+            let scheduled = schedule(&ctx, &results, track_publications.then_some(&enqueue));
             recorder.update(|report| {
                 report.counters.source_hash_ns = ctx.src_hash_nanos.load(Ordering::Relaxed)
             });
@@ -6638,17 +6686,58 @@ fn build_inner(
             }
             Ok(())
         })();
-        drop(sender);
-        let mut count = 0;
-        let mut errors = Vec::new();
-        for publisher in publishers {
-            let (published, failures) = publisher.join().unwrap();
-            count += published;
-            errors.extend(failures);
+        if pending_uploads.is_some() {
+            publish_cancel.store(true, Ordering::Relaxed);
         }
+        {
+            publish_queue.lock().unwrap().closed = true;
+            publish_cv.notify_all();
+        }
+        for publisher in publishers {
+            publisher.join().unwrap();
+        }
+        let mut guard = publish_queue.lock().unwrap();
+        let count = guard.published_count;
+        let errors = std::mem::take(&mut guard.errors);
+        if let Some(pending_path) = pending_uploads.as_deref() {
+            let deferred: Vec<remote_cache::PublishEntry> = guard
+                .entries
+                .iter()
+                .zip(guard.published.iter())
+                .filter(|(_, &published)| !published)
+                .map(|(entry, _)| (**entry).clone())
+                .collect();
+            drop(guard);
+            let deferred_count = deferred.len();
+            let manifest_result =
+                remote_cache::write_publish_manifest(pending_path, &ctx.store, deferred);
+            if let Some(start) = publication_start {
+                finish_report_stage(&recorder, "publish", start);
+            }
+            for error in &errors {
+                eprintln!("corgi warning: {error}");
+            }
+            if deferred_count > 0 {
+                status!(
+                    "Uploaded",
+                    "{count} cache results ({deferred_count} pending in `{}`)",
+                    pending_path.display()
+                );
+            } else {
+                status!("Uploaded", "{count} cache results");
+            }
+            if let Err(manifest_error) = manifest_result {
+                return Err(match build_result {
+                    Ok(()) => manifest_error,
+                    Err(build_error) => build_error.context(format!("{manifest_error:#}")),
+                });
+            }
+            return build_result;
+        }
+        drop(guard);
         if let Some(start) = publication_start {
             finish_report_stage(&recorder, "publish", start);
-            status!("Published", "{count} cache results");
+            status!("Uploaded", "{count} cache results");
         }
         if !errors.is_empty() {
             let error = anyhow::anyhow!(errors.join("\n"));
@@ -6659,6 +6748,17 @@ fn build_inner(
         }
         build_result
     })
+}
+
+pub fn upload_pending(
+    store: Store,
+    config: Option<crate::remote::Config>,
+    path: &Path,
+) -> Result<()> {
+    let config = config.context("`corgi cache upload` requires [cache] in corgi.toml")?;
+    let count = remote_cache::publish_manifest_file(&store, config, path)?;
+    status!("Uploaded", "{count} cache results");
+    Ok(())
 }
 
 /// What the plan cache stores: CAS pointers to the cargo metadata and

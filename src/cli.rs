@@ -117,7 +117,7 @@ pub fn invocation_directory(argv: &[OsString]) -> Option<PathBuf> {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run normally, then publish successful results (including local hits)
+    /// Manage the remote cache
     Cache {
         #[command(subcommand)]
         command: CacheCommand,
@@ -163,12 +163,23 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum CacheCommand {
-    /// Build and publish artifacts
+    /// Build and upload artifacts (deprecated alias for `corgi build --upload`)
+    #[command(hide = true)]
     Build(WorkspaceBuildArgs),
-    /// Build, run tests, and publish artifacts and successful test results
+    /// Build, run tests, and upload artifacts and successful test results (deprecated alias for `corgi test --upload`)
+    #[command(hide = true)]
     Test(TestArgs),
+    /// Upload pending cache entries recorded by `--pending-uploads`
+    Upload(CacheUploadArgs),
     /// Set up the project's private cache and local store
     Setup,
+}
+
+#[derive(Debug, Args)]
+pub struct CacheUploadArgs {
+    /// Pending-uploads file written by `--pending-uploads`
+    #[arg(value_name = "FILE")]
+    pub file: PathBuf,
 }
 
 /// Output format for build results.
@@ -236,6 +247,14 @@ pub struct BuildArgs {
     /// Emit Cargo-compatible JSON for exported artifacts (build only)
     #[arg(long, value_enum, default_value = "human")]
     pub message_format: MessageFormat,
+
+    /// Upload executed build and test results to the remote cache (build/test only)
+    #[arg(long)]
+    pub upload: bool,
+
+    /// Write remaining un-uploaded cache entries to FILE instead of blocking or failing on upload (build/test only)
+    #[arg(long, value_name = "FILE")]
+    pub pending_uploads: Option<PathBuf>,
 }
 
 #[derive(Debug, Args, Default)]
@@ -1002,5 +1021,47 @@ mod tests {
             panic!("fmt command not parsed");
         };
         assert_eq!(args.args, ["--check"]);
+    }
+
+    #[test]
+    fn cache_upload_and_pending_uploads_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "corgi",
+            "build",
+            "--workspace",
+            "--upload",
+            "--pending-uploads",
+            "pending.json",
+        ])
+        .unwrap();
+        let Some(Command::Build(args)) = cli.command else {
+            panic!("build command not parsed");
+        };
+        assert!(args.workspace);
+        assert!(args.build.upload);
+        assert_eq!(
+            args.build.pending_uploads.as_deref(),
+            Some(std::path::Path::new("pending.json"))
+        );
+
+        let cli =
+            Cli::try_parse_from(["corgi", "test", "--pending-uploads", "pending.json"]).unwrap();
+        let Some(Command::Test(args)) = cli.command else {
+            panic!("test command not parsed");
+        };
+        assert!(!args.build.upload);
+        assert_eq!(
+            args.build.pending_uploads.as_deref(),
+            Some(std::path::Path::new("pending.json"))
+        );
+
+        let cli = Cli::try_parse_from(["corgi", "cache", "upload", "pending.json"]).unwrap();
+        let Some(Command::Cache {
+            command: CacheCommand::Upload(args),
+        }) = cli.command
+        else {
+            panic!("cache upload command not parsed");
+        };
+        assert_eq!(args.file, PathBuf::from("pending.json"));
     }
 }

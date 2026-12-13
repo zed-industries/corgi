@@ -1,4 +1,7 @@
-use super::{Cache, Config, Credentials, Temporary, MAX_RECORD};
+use super::{
+    is_cancelled, Cache, Config, Credentials, RequestTimeouts, Temporary,
+    DEFAULT_MAX_EXECUTABLE_BYTES, MAX_RECORD,
+};
 use std::{
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
@@ -18,6 +21,7 @@ fn consecutive_requests_reuse_the_same_connection() {
         macos_cache_path: None,
         op_access_key_id: None,
         op_secret_access_key: None,
+        max_executable_bytes: DEFAULT_MAX_EXECUTABLE_BYTES,
     })
     .unwrap();
     let key = "a".repeat(64);
@@ -39,6 +43,7 @@ fn signed_requests_reuse_the_same_connection() {
         macos_cache_path: None,
         op_access_key_id: None,
         op_secret_access_key: None,
+        max_executable_bytes: DEFAULT_MAX_EXECUTABLE_BYTES,
     })
     .unwrap();
     let credentials = Credentials {
@@ -46,7 +51,7 @@ fn signed_requests_reuse_the_same_connection() {
         secret: "fixture-secret".into(),
     };
     let output = Temporary::new(&std::env::temp_dir()).unwrap();
-    let url = format!("{url}/corgi/v2/actions/{}.json", "a".repeat(64));
+    let url = format!("{url}/corgi/v3/actions/{}.json", "a".repeat(64));
     for _ in 0..2 {
         assert_eq!(
             cache
@@ -59,6 +64,7 @@ fn signed_requests_reuse_the_same_connection() {
                     MAX_RECORD,
                     &AtomicBool::new(false),
                     &[],
+                    RequestTimeouts::METADATA,
                 )
                 .unwrap(),
             200
@@ -93,6 +99,7 @@ fn cancellation_interrupts_an_unresponsive_connection() {
             macos_cache_path: None,
             op_access_key_id: None,
             op_secret_access_key: None,
+            max_executable_bytes: DEFAULT_MAX_EXECUTABLE_BYTES,
         })
         .unwrap()
         .fetch_record(&"a".repeat(64), &request_cancel)
@@ -111,6 +118,61 @@ fn cancellation_interrupts_an_unresponsive_connection() {
     assert!(
         start.elapsed() < Duration::from_secs(3),
         "cancellation should not wait for a transport timeout"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn cancellation_interrupts_an_unresponsive_publish() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/bucket", listener.local_addr().unwrap());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (started, waiting) = mpsc::channel();
+    let server_cancel = Arc::clone(&cancel);
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        started.send(()).unwrap();
+        while !server_cancel.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(stream);
+    });
+    let write_config = super::WriteConfig {
+        url: url.clone(),
+        credentials: Credentials {
+            access: "fixture-access".into(),
+            secret: "fixture-secret".into(),
+        },
+    };
+    let request_cancel = Arc::clone(&cancel);
+    let request = thread::spawn(move || {
+        Cache::new(Config {
+            read_url: url,
+            macos_cache_path: None,
+            op_access_key_id: None,
+            op_secret_access_key: None,
+            max_executable_bytes: DEFAULT_MAX_EXECUTABLE_BYTES,
+        })
+        .unwrap()
+        .publish_with_config(
+            &"b".repeat(64),
+            br#"{"blobs":[]}"#,
+            &[],
+            &write_config,
+            &request_cancel,
+        )
+    });
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let start = Instant::now();
+    cancel.store(true, Ordering::Relaxed);
+    let error = request.join().unwrap().unwrap_err();
+    assert!(
+        is_cancelled(&error),
+        "cancelled publish should report cancellation, got: {error:#}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "publish cancellation should not wait for a transport timeout"
     );
     server.join().unwrap();
 }
@@ -143,7 +205,7 @@ fn respond(
 ) -> std::io::Result<()> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    if !line.starts_with("GET /bucket/corgi/v2/actions/") {
+    if !line.starts_with("GET /bucket/corgi/v3/actions/") {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     let mut authorized = false;

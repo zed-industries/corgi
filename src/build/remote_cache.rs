@@ -3,6 +3,7 @@
 //! A local copy of that association makes an imported root reusable even when
 //! none of its dependency artifacts or read-set manifests were downloaded.
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Record {
@@ -249,16 +250,32 @@ pub(super) fn install(ctx: &Ctx, index: usize, record: Record) -> Result<UnitRes
         .context("complete remote result could not be installed")
 }
 
-pub(super) fn publish_one(
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct PublishManifest {
+    pub(super) namespace: String,
+    pub(super) store_root: PathBuf,
+    pub(super) entries: Vec<PublishEntry>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct PublishEntry {
+    pub(super) label: String,
+    pub(super) remote_key: String,
+    pub(super) blobs: Vec<String>,
+    pub(super) record_json: String,
+}
+
+pub(super) fn prepare_publication(
     ctx: &Ctx,
     results: &[OnceLock<UnitResult>],
     index: usize,
-) -> Result<bool> {
+) -> Result<Option<PublishEntry>> {
     let cache = ctx.remote.as_ref().context("remote cache disabled")?;
-    let publication = (|| -> Result<bool> {
+    let label = describe(ctx, index);
+    let prepared = (|| -> Result<Option<PublishEntry>> {
         let plan = &ctx.action_plans[index];
         if !plan.cache_policy.writes() {
-            return Ok(false);
+            return Ok(None);
         }
         let result = results[index]
             .get()
@@ -275,14 +292,158 @@ pub(super) fn publish_one(
             paths.iter().all(|path| path.is_file()),
             "local artifact blobs missing"
         );
-        let refs = record
+        if matches!(ctx.units[index].kind, Kind::Bin | Kind::Test) {
+            let mut total_bytes = 0u64;
+            for path in &paths {
+                total_bytes = total_bytes.saturating_add(fs::metadata(path)?.len());
+            }
+            if total_bytes > cache.max_executable_bytes() {
+                if ctx.verbose {
+                    eprintln!(
+                        "corgi: skipping remote upload of {label} ({total_bytes} bytes exceeds max-executable-bytes={})",
+                        cache.max_executable_bytes()
+                    );
+                }
+                return Ok(None);
+            }
+        }
+        let record_json = serde_json::to_string(&record)?;
+        Ok(Some(PublishEntry {
+            label: label.clone(),
+            remote_key: record.remote_key,
+            blobs: record.blobs,
+            record_json,
+        }))
+    })();
+    prepared.with_context(|| format!("cache publication preparation failed for {label}"))
+}
+
+pub(super) fn publish_entry(
+    cache: &crate::remote::Cache,
+    store: &Store,
+    entry: &PublishEntry,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let publication = (|| -> Result<()> {
+        let paths = entry
+            .blobs
+            .iter()
+            .map(|hash| store.cache_path(hash))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            paths.iter().all(|path| path.is_file()),
+            "local artifact blobs missing"
+        );
+        let refs = entry
             .blobs
             .iter()
             .zip(&paths)
             .map(|(hash, path)| crate::remote::BlobRef { hash, path })
             .collect::<Vec<_>>();
-        cache.publish(&record.remote_key, &serde_json::to_vec(&record)?, &refs)?;
-        Ok(true)
+        cache.publish(
+            &entry.remote_key,
+            entry.record_json.as_bytes(),
+            &refs,
+            cancel,
+        )?;
+        Ok(())
     })();
-    publication.with_context(|| format!("cache publication failed for {}", describe(ctx, index)))
+    publication.with_context(|| format!("cache publication failed for {}", entry.label))
+}
+
+pub(super) fn write_publish_manifest(
+    path: &Path,
+    store: &Store,
+    entries: Vec<PublishEntry>,
+) -> Result<()> {
+    let manifest = PublishManifest {
+        namespace: crate::remote::NAMESPACE.to_string(),
+        store_root: store.root.clone(),
+        entries,
+    };
+    let bytes = serde_json::to_vec_pretty(&manifest)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("creating manifest directory {}", parent.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("manifest");
+    let tmp = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
+    let write_result = fs::write(&tmp, &bytes).and_then(|()| fs::rename(&tmp, path));
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("writing publish manifest {}", path.display()));
+    }
+    Ok(())
+}
+
+pub(super) fn publish_manifest_file(
+    store: &Store,
+    config: crate::remote::Config,
+    manifest_path: &Path,
+) -> Result<usize> {
+    let bytes = fs::read(manifest_path)
+        .with_context(|| format!("reading publish manifest {}", manifest_path.display()))?;
+    let manifest: PublishManifest = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing publish manifest {}", manifest_path.display()))?;
+    anyhow::ensure!(
+        manifest.namespace == crate::remote::NAMESPACE,
+        "publish manifest namespace `{}` does not match `{}`",
+        manifest.namespace,
+        crate::remote::NAMESPACE
+    );
+    anyhow::ensure!(
+        manifest.store_root == store.root,
+        "publish manifest store {} does not match active store {}",
+        manifest.store_root.display(),
+        store.root.display()
+    );
+    let cache = crate::remote::Cache::new(config)?;
+    cache.validate_write_config()?;
+    if manifest.entries.is_empty() {
+        return Ok(0);
+    }
+    let cancel = AtomicBool::new(false);
+    let next = AtomicUsize::new(0);
+    let workers = crate::remote::PUT_CONCURRENCY.min(manifest.entries.len());
+    let (count, errors) = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let cache = &cache;
+            let entries = &manifest.entries;
+            let next = &next;
+            let cancel = &cancel;
+            handles.push(scope.spawn(move || {
+                let mut published = 0usize;
+                let mut errors = Vec::new();
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(entry) = entries.get(index) else {
+                        break;
+                    };
+                    match publish_entry(cache, store, entry, cancel) {
+                        Ok(()) => published += 1,
+                        Err(error) => errors.push(format!("{error:#}")),
+                    }
+                }
+                (published, errors)
+            }));
+        }
+        let mut total = 0usize;
+        let mut all_errors = Vec::new();
+        for handle in handles {
+            let (published, errors) = handle.join().unwrap();
+            total += published;
+            all_errors.extend(errors);
+        }
+        (total, all_errors)
+    });
+    if !errors.is_empty() {
+        anyhow::bail!("{}", errors.join("\n"));
+    }
+    Ok(count)
 }

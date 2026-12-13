@@ -239,8 +239,162 @@ fn cache_publication_bounds_parallel_uploads() {
     fixture.run(&["cache", "build"]);
     let peak = fixture.remote.objects.lock().unwrap().peak_puts;
     assert!(
-        (2..=4).contains(&peak),
-        "expected 2–4 concurrent PUTs, got {peak}"
+        (2..=8).contains(&peak),
+        "expected 2–8 concurrent PUTs, got {peak}"
+    );
+}
+
+#[test]
+fn best_effort_upload_defers_remaining_uploads_to_cache_upload() {
+    let fixture = Fixture::new("remote-defer");
+    let pending_path = fixture.directory.path.join("pending-uploads.json");
+    fixture.run(&["build"]);
+    fixture.clear_results();
+
+    // Simulate stalled R2 writes during `corgi build --upload --pending-uploads`:
+    // the build must still finish promptly and defer remaining entries.
+    fixture.remote.objects.lock().unwrap().hang_puts = true;
+    let start = Instant::now();
+    let output = fixture.run(&[
+        "build",
+        "--upload",
+        "--pending-uploads",
+        pending_path.to_str().unwrap(),
+    ]);
+    fixture.remote.objects.lock().unwrap().hang_puts = false;
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "best-effort upload must not hang on stalled uploads"
+    );
+    assert!(output.contains("pending in"), "{output}");
+    let pending: Value = serde_json::from_slice(&fs::read(&pending_path).unwrap()).unwrap();
+    assert!(
+        !pending["entries"].as_array().unwrap().is_empty(),
+        "stalled uploads should be recorded in the pending-uploads file"
+    );
+
+    // Finish uploading deferred entries in a separate step.
+    let upload_output = fixture.run(&["cache", "upload", pending_path.to_str().unwrap()]);
+    assert!(upload_output.contains("Uploaded"), "{upload_output}");
+    fixture
+        .remote
+        .record(|record| record["spec"]["target"]["name"] == "app");
+
+    // Verify a cold build now downloads the uploaded result from R2.
+    fixture.clear_results();
+    let download_output = fixture.run(&["build"]);
+    assert!(download_output.contains("Downloaded"), "{download_output}");
+    fixture.assert_binary_output("42\n");
+
+    // Also verify `corgi build --pending-uploads` works without write credentials,
+    // and uploading an empty file exits cleanly without R2 requests.
+    let no_creds_pending = fixture.directory.path.join("no-creds.json");
+    fixture.clear_results();
+    fixture.remote.objects.lock().unwrap().bytes.clear();
+    fixture.remote.objects.lock().unwrap().requests.clear();
+    let build_only = fixture
+        .command(&[
+            "build",
+            "--pending-uploads",
+            no_creds_pending.to_str().unwrap(),
+        ])
+        .env_remove("CORGI_R2_WRITE_URL")
+        .env_remove("CORGI_R2_ACCESS_KEY_ID")
+        .env_remove("CORGI_R2_SECRET_ACCESS_KEY")
+        .output()
+        .unwrap();
+    assert_success(&build_only, "build --pending-uploads without write creds");
+    let entries: Value = serde_json::from_slice(&fs::read(&no_creds_pending).unwrap()).unwrap();
+    assert!(!entries["entries"].as_array().unwrap().is_empty());
+    fixture.run(&["cache", "upload", no_creds_pending.to_str().unwrap()]);
+    fixture
+        .remote
+        .record(|record| record["spec"]["target"]["name"] == "app");
+
+    // Running `corgi build --pending-uploads` when everything is cached produces
+    // an empty file that `corgi cache upload` handles cleanly.
+    let empty_pending = fixture.directory.path.join("empty.json");
+    fixture.run(&[
+        "build",
+        "--pending-uploads",
+        empty_pending.to_str().unwrap(),
+    ]);
+    fixture.remote.objects.lock().unwrap().requests.clear();
+    let empty_upload = fixture.run(&["cache", "upload", empty_pending.to_str().unwrap()]);
+    assert!(
+        empty_upload.contains("Uploaded 0 cache results"),
+        "{empty_upload}"
+    );
+    assert!(fixture.remote.objects.lock().unwrap().requests.is_empty());
+}
+
+#[test]
+fn max_executable_bytes_skips_oversized_executables_but_publishes_libs_and_test_runs() {
+    let fixture = Fixture::new("remote-exe-cap");
+    fixture.write(
+        "tests/smoke.rs",
+        "#[test]\nfn passes() { assert_eq!(dependency::value(), 42); }\n",
+    );
+    fixture.write(
+        "corgi.toml",
+        &format!(
+            "[cache]\nread-url = \"{}/read\"\nmax-executable-bytes = 0\n",
+            fixture.remote.url
+        ),
+    );
+    fixture.run(&["test", "--upload"]);
+    let published_targets: Vec<(String, String)> = fixture
+        .remote
+        .objects
+        .lock()
+        .unwrap()
+        .bytes
+        .iter()
+        .filter(|(path, _)| path.contains("/actions/"))
+        .map(|(_, bytes)| {
+            let record: Value = serde_json::from_slice(bytes).unwrap();
+            let action = record["spec"]["action"].as_str().unwrap();
+            if action == "test_run" {
+                ("test_run".to_owned(), "smoke".to_owned())
+            } else if action == "compile" {
+                (
+                    record["spec"]["kind"].as_str().unwrap().to_owned(),
+                    record["spec"]["target"]["name"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                )
+            } else {
+                (action.to_owned(), String::new())
+            }
+        })
+        .collect();
+    assert!(
+        published_targets
+            .iter()
+            .any(|(kind, name)| kind == "compile" && name == "dependency"),
+        "library targets must still publish: {published_targets:?}"
+    );
+    assert!(
+        published_targets.iter().any(|(kind, _)| kind == "test_run"),
+        "test-run results must still publish: {published_targets:?}"
+    );
+    assert!(
+        !published_targets
+            .iter()
+            .any(|(kind, name)| kind == "compile" && (name == "app" || name == "smoke")),
+        "executables exceeding max-executable-bytes must be skipped: {published_targets:?}"
+    );
+
+    // Clearing local results and re-running `corgi test` still downloads the cached
+    // TestRun from R2 and skips compiling/running the skipped test executable.
+    fixture.clear_results();
+    let output = fixture.run(&["test", "--test", "smoke"]);
+    assert!(output.contains("Downloaded"), "{output}");
+    let report = fixture.report();
+    assert_eq!(
+        report_unit(&report, &fixture.directory.package_name, "test_run")["cache"]["probe"],
+        "remote"
     );
 }
 
@@ -335,7 +489,7 @@ fn remote_build_cache_lifecycle() {
         .unwrap()["hash"]
         .as_str()
         .unwrap();
-    let blob_path = format!("corgi/v2/blobs/{binary_hash}");
+    let blob_path = format!("corgi/v3/blobs/{binary_hash}");
     fixture.remote.retain_record(&record_path, &record);
     fixture.clear_results();
     // An unrelated nested build output must not change the remote source key.
@@ -378,7 +532,10 @@ fn remote_build_cache_lifecycle() {
         .bytes
         .remove(&blob_path)
         .unwrap();
-    assert!(original.starts_with(&[0x1f, 0x8b]), "blob must be gzipped");
+    assert!(
+        original.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]),
+        "blob must be zstd-compressed"
+    );
     fixture.run(&["cache", "build"]);
     {
         let objects = fixture.remote.objects.lock().unwrap();
@@ -490,21 +647,14 @@ fn remote_build_cache_lifecycle() {
         &format!("[cache]\nread-url = \"{}/read\"\n", fixture.remote.url),
     );
 
-    let corrupt = fixture.store.join("corrupt");
-    fs::write(&corrupt, b"corrupt").unwrap();
-    let compressed = Command::new("gzip")
-        .args(["-n", "-c"])
-        .arg(&corrupt)
-        .output()
-        .unwrap();
-    assert_success(&compressed, "gzip corrupt content");
+    let compressed = zstd::stream::encode_all(&b"corrupt"[..], 1).unwrap();
     fixture
         .remote
         .objects
         .lock()
         .unwrap()
         .bytes
-        .insert(blob_path.clone(), compressed.stdout);
+        .insert(blob_path.clone(), compressed);
     fixture.clear_results();
     fixture.run(&["build"]);
     let report = fixture.report();
@@ -877,7 +1027,7 @@ os.execvp(tool, [tool, *sys.argv[1:]])
         ] {
             command.env_remove(variable);
         }
-        if arguments.first() == Some(&"cache") {
+        if arguments.first() == Some(&"cache") || arguments.contains(&"--upload") {
             command
                 .env("CORGI_R2_WRITE_URL", format!("{}/bucket", self.remote.url))
                 .env("CORGI_R2_ACCESS_KEY_ID", "fixture-access")
@@ -938,6 +1088,7 @@ struct Objects {
     slow_blob: Option<String>,
     transient_failures: usize,
     slow_put: bool,
+    hang_puts: bool,
     active_puts: usize,
     peak_puts: usize,
 }
@@ -1009,7 +1160,7 @@ impl HttpCache {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|hash| format!("corgi/v2/blobs/{}", hash.as_str().unwrap())),
+                .map(|hash| format!("corgi/v3/blobs/{}", hash.as_str().unwrap())),
         );
         self.objects
             .lock()
@@ -1059,6 +1210,7 @@ fn serve(
     let mut authorization = String::new();
     let mut create_only = false;
     let mut encoding = String::new();
+    let mut content_type = String::new();
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -1071,6 +1223,7 @@ fn serve(
             match name.to_ascii_lowercase().as_str() {
                 "content-length" => length = value.trim().parse().unwrap(),
                 "content-encoding" => encoding = value.trim().to_owned(),
+                "content-type" => content_type = value.trim().to_owned(),
                 "authorization" => {
                     authenticated = true;
                     authorization = value.trim().to_owned();
@@ -1096,7 +1249,7 @@ fn serve(
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    let (gate, slow_blob, slow_put) = {
+    let (gate, slow_blob, slow_put, hang_put) = {
         let mut state = objects.lock().unwrap();
         state.requests.push((method.clone(), path.clone()));
         let gate = state
@@ -1104,6 +1257,7 @@ fn serve(
             .clone()
             .filter(|(key, _)| public && key == &path);
         let slow_put = method == "PUT" && state.slow_put;
+        let hang_put = method == "PUT" && state.hang_puts;
         if slow_put {
             state.active_puts += 1;
             state.peak_puts = state.peak_puts.max(state.active_puts);
@@ -1112,8 +1266,15 @@ fn serve(
             gate,
             method == "GET" && state.slow_blob.as_ref() == Some(&path),
             slow_put,
+            hang_put,
         )
     };
+    if hang_put {
+        while !stopped.load(Ordering::Relaxed) && objects.lock().unwrap().hang_puts {
+            thread::sleep(Duration::from_millis(10));
+        }
+        return Ok(());
+    }
     if slow_put {
         // Hold the first upload until another publisher reaches the server.
         // A fixed sleep would mistake a heavily loaded compiler for serial I/O.
@@ -1147,11 +1308,13 @@ fn serve(
                 .map(|bytes| (200, bytes.clone()))
                 .unwrap_or((404, Vec::new())),
             "PUT" => {
+                assert!(
+                    encoding.is_empty(),
+                    "zstd blobs must not use Content-Encoding"
+                );
                 if blob {
-                    assert_eq!(encoding, "gzip");
-                    assert!(body.starts_with(&[0x1f, 0x8b]));
-                } else {
-                    assert!(encoding.is_empty());
+                    assert_eq!(content_type, "application/zstd");
+                    assert!(body.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
                 }
                 if path.contains("/actions/") {
                     assert!(create_only);
@@ -1159,7 +1322,7 @@ fn serve(
                     for hash in record["blobs"].as_array().unwrap() {
                         assert!(
                             state.bytes.contains_key(&format!(
-                                "corgi/v2/blobs/{}",
+                                "corgi/v3/blobs/{}",
                                 hash.as_str().unwrap()
                             )),
                             "blobs must be published before records"
@@ -1178,13 +1341,8 @@ fn serve(
     };
     write!(
         stream,
-        "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+        "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         response.len(),
-        if blob && status == 200 {
-            "Content-Encoding: gzip\r\n"
-        } else {
-            ""
-        }
     )?;
     if method != "HEAD" {
         if slow_blob && status == 200 {

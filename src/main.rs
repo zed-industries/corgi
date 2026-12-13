@@ -110,7 +110,7 @@ fn real_main() -> Result<()> {
         return Ok(());
     };
     let configured_cache = remote::configured_cache(&dir)?;
-    let (command, publish_cache) = match command {
+    let (command, upload_from_alias) = match command {
         cli::Command::Cache {
             command: cli::CacheCommand::Setup,
         } => {
@@ -196,12 +196,23 @@ fn real_main() -> Result<()> {
                         || matches!(mode, build::Mode::Build),
                     "--message-format=json is supported by `corgi build` only"
                 );
+                let upload_cache = upload_from_alias || args.upload;
+                anyhow::ensure!(
+                    !upload_cache || matches!(mode, build::Mode::Build | build::Mode::Test),
+                    "--upload is supported by `corgi build` and `corgi test` only"
+                );
+                anyhow::ensure!(
+                    args.pending_uploads.is_none()
+                        || matches!(mode, build::Mode::Build | build::Mode::Test),
+                    "--pending-uploads is supported by `corgi build` and `corgi test` only"
+                );
                 build::build(
                     store,
                     &dir,
                     build::BuildOpts {
                         verbose,
-                        publish_cache,
+                        upload_cache,
+                        pending_uploads: args.pending_uploads,
                         release: args.release,
                         profile: args.profile,
                         workspace,
@@ -332,6 +343,9 @@ fn real_main() -> Result<()> {
                 }
                 cli::Command::Fetch => build::fetch(store, &dir),
                 cli::Command::Clean(args) => build::clean(&store, args.cache, args.older_than),
+                cli::Command::Cache {
+                    command: cli::CacheCommand::Upload(args),
+                } => build::upload_pending(store, configured_cache, &args.file),
                 cli::Command::Audit(_) | cli::Command::Pin | cli::Command::Cache { .. } => {
                     unreachable!()
                 }

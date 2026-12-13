@@ -1,24 +1,64 @@
 //! Optional R2 transport. Object expiry (30 days) is a bucket lifecycle policy:
 //! this module neither touches objects nor performs remote garbage collection.
-use crate::store::{sha256_file, Store};
+use crate::store::{hex, sha256_file, Store};
 use anyhow::{bail, ensure, Context, Result};
 use curl::easy::{Easy, List, ReadError, SslOpt};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
+    collections::HashSet,
     fs::{self, OpenOptions},
-    io::{Read, Write},
+    io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
 
-pub const NAMESPACE: &str = "corgi/v2";
+pub const NAMESPACE: &str = "corgi/v3";
 pub const GET_CONCURRENCY: usize = 4;
+pub const PUT_CONCURRENCY: usize = 8;
+pub const DEFAULT_MAX_EXECUTABLE_BYTES: u64 = 32 * 1024 * 1024;
+const BLOB_ZSTD_LEVEL: i32 = 3;
+const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_RECORD: u64 = 4 * 1024 * 1024;
 const MAX_BLOB: u64 = 2 * 1024 * 1024 * 1024;
+
+fn default_max_executable_bytes() -> u64 {
+    DEFAULT_MAX_EXECUTABLE_BYTES
+}
+
+#[derive(Clone, Copy)]
+struct RequestTimeouts {
+    low_speed_limit: u32,
+    low_speed_time: Duration,
+    max_time: Option<Duration>,
+}
+
+impl RequestTimeouts {
+    const METADATA: Self = Self {
+        low_speed_limit: 1024,
+        low_speed_time: Duration::from_secs(15),
+        max_time: Some(Duration::from_secs(30)),
+    };
+
+    const DOWNLOAD_BLOB: Self = Self {
+        low_speed_limit: 1024,
+        low_speed_time: Duration::from_secs(30),
+        max_time: None,
+    };
+
+    const UPLOAD: Self = Self {
+        low_speed_limit: 16 * 1024,
+        low_speed_time: Duration::from_secs(15),
+        max_time: Some(Duration::from_secs(60)),
+    };
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -31,6 +71,11 @@ pub struct Config {
     pub op_access_key_id: Option<String>,
     #[serde(default)]
     pub op_secret_access_key: Option<String>,
+    /// Maximum total uncompressed output size (in bytes) for publishing
+    /// executable (`Bin` / `Test`) actions. Set to 0 to skip all executable
+    /// uploads while still publishing libraries, build scripts, and test runs.
+    #[serde(default = "default_max_executable_bytes")]
+    pub max_executable_bytes: u64,
 }
 
 pub fn configured_cache(dir: &Path) -> Result<Option<Config>> {
@@ -53,6 +98,9 @@ pub fn configured_cache(dir: &Path) -> Result<Option<Config>> {
 pub struct Cache {
     config: Config,
     read_access: ReadAccess,
+    /// Blob hashes already verified or uploaded during this process, avoiding
+    /// redundant HEAD requests across actions sharing a blob or retrying.
+    known_remote_blobs: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Separate handles prevent public reads from inheriting authenticated state.
@@ -115,11 +163,25 @@ impl Config {
     }
 }
 
+pub fn is_cancelled(error: &anyhow::Error) -> bool {
+    error.is::<ReadCancelled>()
+}
+
 fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
         return Err(ReadCancelled.into());
     }
     Ok(())
+}
+
+fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> Result<()> {
+    let deadline = std::time::Instant::now() + duration;
+    while std::time::Instant::now() < deadline {
+        check_cancelled(cancel)?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+    check_cancelled(cancel)
 }
 
 impl Cache {
@@ -132,11 +194,16 @@ impl Cache {
         Ok(Self {
             config,
             read_access,
+            known_remote_blobs: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
     pub fn can_read(&self) -> bool {
         !matches!(self.read_access, ReadAccess::Disabled)
+    }
+
+    pub fn max_executable_bytes(&self) -> u64 {
+        self.config.max_executable_bytes
     }
 
     fn read_credentials(&self) -> Option<&Credentials> {
@@ -161,6 +228,7 @@ impl Cache {
             MAX_RECORD,
             cancel,
             &[],
+            RequestTimeouts::METADATA,
         )?;
         if status == 404 {
             return Ok(None);
@@ -172,7 +240,7 @@ impl Cache {
         Ok(Some(bytes))
     }
 
-    /// Verify a blob, downloading and atomically installing it only if needed.
+    /// Verify a blob, downloading, decompressing, and atomically installing it only if needed.
     pub fn fetch_blob(&self, store: &Store, hash: &str, cancel: &AtomicBool) -> Result<()> {
         ensure!(self.can_read(), "remote cache reads disabled");
         validate_hash(hash)?;
@@ -181,21 +249,27 @@ impl Cache {
         if sha256_file(&destination).ok().as_deref() == Some(hash) {
             return Ok(());
         }
-        let temporary = Temporary::new(&store.root.join("tmp"))?;
+        let tmp_dir = store.root.join("tmp");
+        let compressed = Temporary::new(&tmp_dir)?;
         let status = self.request(
             "GET",
             &self.read_url(&format!("blobs/{hash}")),
-            &temporary.0,
+            &compressed.0,
             None,
             self.read_credentials(),
             MAX_BLOB,
             cancel,
             &[],
+            RequestTimeouts::DOWNLOAD_BLOB,
         )?;
         ensure!(status == 200, "remote blob {hash} returned HTTP {status}");
         check_cancelled(cancel)?;
+        let temporary = Temporary::new(&tmp_dir)?;
+        let digest = decompress_blob_and_hash(&compressed.0, &temporary.0, MAX_BLOB, cancel)
+            .with_context(|| format!("decompressing remote blob {hash}"))?;
+        check_cancelled(cancel)?;
         ensure!(
-            sha256_file(&temporary.0)?.as_str() == hash,
+            digest == hash,
             "remote blob {hash} failed SHA-256 verification"
         );
         check_cancelled(cancel)?;
@@ -213,7 +287,14 @@ impl Cache {
 
     /// Existing records are left unchanged. New records are published only
     /// after their referenced blobs have been checked or uploaded.
-    pub fn publish(&self, key: &str, record: &[u8], blobs: &[BlobRef<'_>]) -> Result<()> {
+    pub fn publish(
+        &self,
+        key: &str,
+        record: &[u8],
+        blobs: &[BlobRef<'_>],
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        check_cancelled(cancel)?;
         validate_hash(key)?;
         ensure!(
             record.len() as u64 <= MAX_RECORD,
@@ -222,10 +303,11 @@ impl Cache {
         record_hashes(record)?;
         let config = WriteConfig::from_env()?;
         for attempt in 0..3 {
-            match self.publish_with_config(key, record, blobs, &config) {
+            check_cancelled(cancel)?;
+            match self.publish_with_config(key, record, blobs, &config, cancel) {
                 Err(error) if attempt < 2 && error.is::<TransientRequestFailure>() => {
                     eprintln!("corgi warning: retrying cache publication: {error:#}");
-                    thread::sleep(Duration::from_millis(250 * (attempt + 1)));
+                    sleep_cancellable(Duration::from_millis(250 * (attempt + 1)), cancel)?;
                 }
                 result => return result,
             }
@@ -239,9 +321,9 @@ impl Cache {
         record: &[u8],
         blobs: &[BlobRef<'_>],
         config: &WriteConfig,
+        cancel: &AtomicBool,
     ) -> Result<()> {
         let credentials = &config.credentials;
-        let cancel = AtomicBool::new(false);
         let output = Temporary::new(&std::env::temp_dir())?;
         let action = config.object_url(&format!("actions/{key}.json"));
         for blob in blobs {
@@ -250,6 +332,7 @@ impl Cache {
         // A lost conditional write restarts inspection, including repair of
         // the winner's references. Bound contention rather than waiting forever.
         for _ in 0..3 {
+            check_cancelled(cancel)?;
             let status = self.request(
                 "GET",
                 &action,
@@ -257,8 +340,9 @@ impl Cache {
                 None,
                 Some(credentials),
                 MAX_RECORD,
-                &cancel,
+                cancel,
                 &[],
+                RequestTimeouts::METADATA,
             )?;
             ensure!(
                 status == 200 || status == 404,
@@ -267,7 +351,7 @@ impl Cache {
             if status == 200 {
                 return Ok(());
             }
-            self.repair_blobs(&record_hashes(record)?, blobs, &output.0, config, &cancel)?;
+            self.repair_blobs(&record_hashes(record)?, blobs, &output.0, config, cancel)?;
             let input = Temporary::new(&std::env::temp_dir())?;
             fs::write(&input.0, record)?;
             let status = self.request(
@@ -277,8 +361,9 @@ impl Cache {
                 Some(&input.0),
                 Some(credentials),
                 MAX_RECORD,
-                &cancel,
+                cancel,
                 &[("If-None-Match", "*")],
+                RequestTimeouts::UPLOAD,
             )?;
             if status == 412 {
                 continue;
@@ -303,6 +388,10 @@ impl Cache {
         let credentials = &config.credentials;
         let mut missing = Vec::new();
         for hash in hashes {
+            check_cancelled(cancel)?;
+            if self.known_remote_blobs.lock().unwrap().contains(hash) {
+                continue;
+            }
             let url = config.object_url(&format!("blobs/{hash}"));
             let status = self.request(
                 "HEAD",
@@ -313,9 +402,12 @@ impl Cache {
                 MAX_BLOB,
                 cancel,
                 &[],
+                RequestTimeouts::METADATA,
             )?;
             match status {
-                200 => {}
+                200 => {
+                    self.known_remote_blobs.lock().unwrap().insert(hash.clone());
+                }
                 404 => {
                     let blob = blobs
                         .iter()
@@ -329,13 +421,15 @@ impl Cache {
                         sha256_file(blob.path)? == blob.hash,
                         "local blob hash mismatch"
                     );
-                    missing.push((url, blob.path));
+                    missing.push((hash.clone(), url, blob.path));
                 }
                 _ => bail!("R2 blob inspection returned HTTP {status}"),
             }
         }
-        for (url, path) in missing {
+        for (hash, url, path) in missing {
+            check_cancelled(cancel)?;
             self.put(&url, path, output, credentials, cancel)?;
+            self.known_remote_blobs.lock().unwrap().insert(hash);
         }
         Ok(())
     }
@@ -349,14 +443,8 @@ impl Cache {
         cancel: &AtomicBool,
     ) -> Result<()> {
         let compressed = Temporary::new(&std::env::temp_dir())?;
-        let status = std::process::Command::new("gzip")
-            .args(["-n", "-c", "--"])
-            .arg(input)
-            .stdout(fs::File::create(&compressed.0)?)
-            .stderr(Stdio::null())
-            .status()
-            .context("compressing remote blob with gzip")?;
-        ensure!(status.success(), "gzip compression failed ({status})");
+        compress_blob_zstd(input, &compressed.0, cancel)
+            .context("compressing remote blob with zstd")?;
         let status = self.request(
             "PUT",
             url,
@@ -365,10 +453,8 @@ impl Cache {
             Some(credentials),
             MAX_RECORD,
             cancel,
-            &[
-                ("Content-Type", "application/octet-stream"),
-                ("Content-Encoding", "gzip"),
-            ],
+            &[("Content-Type", "application/zstd")],
+            RequestTimeouts::UPLOAD,
         )?;
         ensure!(
             (200..300).contains(&status),
@@ -395,6 +481,7 @@ impl Cache {
         limit: u64,
         cancel: &AtomicBool,
         headers: &[(&str, &str)],
+        timeouts: RequestTimeouts,
     ) -> Result<u16> {
         if std::env::var_os("CORGI_CURL").is_some() {
             return self.request_via_command(
@@ -406,6 +493,7 @@ impl Cache {
                 limit,
                 cancel,
                 headers,
+                timeouts,
             );
         }
         self.request_with_connection(
@@ -417,6 +505,7 @@ impl Cache {
             limit,
             cancel,
             headers,
+            timeouts,
         )
     }
 
@@ -431,6 +520,7 @@ impl Cache {
         limit: u64,
         cancel: &AtomicBool,
         headers: &[(&str, &str)],
+        timeouts: RequestTimeouts,
     ) -> Result<u16> {
         check_cancelled(cancel)?;
         // -q must be first: never inherit ~/.curlrc credentials or redirects.
@@ -447,20 +537,20 @@ impl Cache {
                 "--connect-timeout",
                 "5",
                 "--speed-limit",
-                "1024",
+                &timeouts.low_speed_limit.to_string(),
                 "--speed-time",
-                "30",
+                &timeouts.low_speed_time.as_secs().max(1).to_string(),
                 "--max-filesize",
                 &limit.to_string(),
                 "--output",
             ])
             .arg(output)
             .args(["--write-out", "%{http_code}", "--url", url]);
+        if let Some(max_time) = timeouts.max_time {
+            command.args(["--max-time", &max_time.as_secs().max(1).to_string()]);
+        }
         for (name, value) in headers {
             command.args(["--header", &format!("{name}: {value}")]);
-        }
-        if method == "GET" {
-            command.arg("--compressed");
         }
         if method == "HEAD" {
             command.arg("--head");
@@ -520,8 +610,8 @@ impl Cache {
             "{method} {url}: R2 curl transport failed ({})",
             response.status
         );
-        // Content-Length describes compressed bytes; bound the decoded file too,
-        // including writes between the last polling check and curl's exit.
+        // Bound the received response file, including writes between the last
+        // polling check and curl's exit.
         ensure!(
             fs::metadata(output)?.len() <= limit,
             "remote request exceeded response size limits"
@@ -545,6 +635,7 @@ impl Cache {
         limit: u64,
         cancel: &AtomicBool,
         headers: &[(&str, &str)],
+        timeouts: RequestTimeouts,
     ) -> Result<u16> {
         check_cancelled(cancel)?;
         validate_base_url(url)?;
@@ -563,8 +654,11 @@ impl Cache {
             // The statically linked Rustls backend needs an explicit verifier.
             easy.ssl_options(SslOpt::new().native_ca(true))?;
             easy.connect_timeout(Duration::from_secs(5))?;
-            easy.low_speed_limit(1024)?;
-            easy.low_speed_time(Duration::from_secs(30))?;
+            easy.low_speed_limit(timeouts.low_speed_limit)?;
+            easy.low_speed_time(timeouts.low_speed_time)?;
+            if let Some(max_time) = timeouts.max_time {
+                easy.timeout(max_time)?;
+            }
             easy.max_filesize(limit)?;
             easy.progress(true)?;
             if let Some(credentials) = credentials {
@@ -584,7 +678,6 @@ impl Cache {
                 easy.nobody(true)?;
             } else if method == "GET" {
                 easy.get(true)?;
-                easy.accept_encoding("")?;
             } else if method == "PUT" {
                 easy.upload(true)?;
                 easy.in_filesize(
@@ -654,6 +747,54 @@ impl Cache {
             Ok(status)
         })
     }
+}
+
+fn compress_blob_zstd(input: &Path, output: &Path, cancel: &AtomicBool) -> Result<()> {
+    let mut reader = BufReader::new(fs::File::open(input)?);
+    let writer = BufWriter::new(fs::File::create(output)?);
+    let mut encoder = zstd::stream::write::Encoder::new(writer, BLOB_ZSTD_LEVEL)?;
+    let mut buffer = [0u8; STREAM_BUFFER_BYTES];
+    loop {
+        check_cancelled(cancel)?;
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        encoder.write_all(&buffer[..count])?;
+    }
+    let mut writer = encoder.finish()?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn decompress_blob_and_hash(
+    input: &Path,
+    output: &Path,
+    limit: u64,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    let reader = BufReader::new(fs::File::open(input)?);
+    let mut decoder = zstd::stream::read::Decoder::new(reader)?;
+    let mut writer = BufWriter::new(fs::File::create(output)?);
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; STREAM_BUFFER_BYTES];
+    let mut total = 0u64;
+    loop {
+        check_cancelled(cancel)?;
+        let count = decoder.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        total = total.saturating_add(count as u64);
+        ensure!(
+            total <= limit,
+            "remote request exceeded response size limits"
+        );
+        hasher.update(&buffer[..count]);
+        writer.write_all(&buffer[..count])?;
+    }
+    writer.flush()?;
+    Ok(hex(&hasher.finalize()))
 }
 
 fn validate_hash(hash: &str) -> Result<()> {
