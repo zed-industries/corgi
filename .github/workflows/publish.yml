@@ -19,13 +19,11 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            runner: namespace-profile-delta-small;overrides.cache-tag=corgi-linux
-            use_namespace_cache: true
+            runner: ubuntu-24.04
             llvm_platform: linux-x64
             llvm_sha256_variable: CORGI_LLVM_TOOLS_SHA256_LINUX_X64
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
-            use_namespace_cache: false
             llvm_platform: linux-arm64
             llvm_sha256_variable: CORGI_LLVM_TOOLS_SHA256_LINUX_ARM64
     runs-on: ${{ matrix.runner }}
@@ -35,13 +33,6 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
-
-      - name: Cache Rust dependencies
-        if: matrix.use_namespace_cache
-        uses: namespacelabs/nscloud-cache-action@v1
-        with:
-          cache: rust
-          path: ~/.rustup
 
       - name: Verify release tag
         id: version
@@ -58,9 +49,7 @@ jobs:
           sudo apt-get install -y bubblewrap zstd
           # Ubuntu 24.04's AppArmor policy blocks unprivileged user namespaces.
           # This runner is ephemeral; Corgi still requires Bubblewrap's sandbox.
-          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       # Corgi provisions these llvm-tools (libclang plus the libstdc++ it
       # links) when a Linux build uses bindgen. The script is idempotent and

@@ -167,15 +167,23 @@ pub(super) fn run(
         // staging after the worker begins cleanup or installs the winner.
         #[cfg(unix)]
         {
-            let result = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let pgid = -(child.id() as i32);
+            let result = unsafe { libc::kill(pgid, libc::SIGKILL) };
             if result != 0 {
                 let error = std::io::Error::last_os_error();
-                // macOS returns EPERM for a group containing only zombies.
-                // Confirm exit before treating it as an already-stopped group.
-                let already_exited = cfg!(target_os = "macos")
-                    && error.raw_os_error() == Some(libc::EPERM)
-                    && child.try_wait().context(TeardownFailed)?.is_some();
-                if error.raw_os_error() != Some(libc::ESRCH) && !already_exited {
+                if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EPERM) {
+                    // macOS returns EPERM when every process in the group is exiting
+                    // or already a zombie (even before wait4(WNOHANG) sees the exit).
+                    // Kill and reap the leader, then verify no group member remains.
+                    let _ = child.kill();
+                    child.wait().context(TeardownFailed)?;
+                    let retry = unsafe { libc::kill(pgid, libc::SIGKILL) };
+                    if retry != 0
+                        && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                    {
+                        return Err(error).context(TeardownFailed);
+                    }
+                } else if error.raw_os_error() != Some(libc::ESRCH) {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(error).context(TeardownFailed);
