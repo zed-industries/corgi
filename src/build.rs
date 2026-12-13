@@ -664,6 +664,8 @@ enum ResolvedToolchain {
         /// `LIBCLANG_PATH` for Corgi's pinned header parser; None when
         /// unsupported.
         libclang_path: Option<String>,
+        /// Pinned macOS target toolchain when cross-compiling to Apple Darwin.
+        darwin: Option<Box<MacosRuntime>>,
     },
 }
 
@@ -677,11 +679,14 @@ impl ResolvedToolchain {
 
     fn darwin_runtime(&self, platform: &str) -> Option<&MacosRuntime> {
         match self {
-            Self::Supplied(_) | Self::ManagedLinux { .. } => None,
+            Self::Supplied(_) => None,
             Self::ManagedDarwin(managed) => managed
                 .runtimes
                 .iter()
                 .find(|runtime| runtime.platform == platform),
+            Self::ManagedLinux { darwin, .. } => darwin
+                .as_deref()
+                .filter(|runtime| runtime.platform == platform),
         }
     }
 
@@ -731,6 +736,7 @@ impl ResolvedToolchain {
                 runtime,
                 host_dependencies,
                 libclang_path,
+                darwin,
             } => (
                 (
                     format!("zig clang {}", crate::zig::VERSION),
@@ -740,7 +746,10 @@ impl ResolvedToolchain {
                         runtime.identity
                     ),
                 ),
-                String::new(),
+                darwin
+                    .as_ref()
+                    .map(|runtime| runtime.identity.clone())
+                    .unwrap_or_default(),
                 libclang_path
                     .as_ref()
                     .map(|_| format!("llvm-tools-{}", crate::zig::VERSION))
@@ -857,6 +866,7 @@ struct MacosRuntime {
     logical_directory: PathBuf,
     config: crate::macos::DriverConfig,
     bindgen_args: String,
+    cmake_toolchain: Option<PathBuf>,
     identity: String,
 }
 
@@ -948,7 +958,7 @@ fn setup_darwin_runtimes(
         host,
         host,
         rust_toolchain,
-        &dsymutil,
+        Some(&dsymutil),
         &compiler_rt,
         deployment,
     )?;
@@ -961,7 +971,7 @@ fn setup_darwin_runtimes(
             host,
             target,
             rust_toolchain,
-            &dsymutil,
+            Some(&dsymutil),
             &compiler_rt,
             deployment,
         )?);
@@ -3305,10 +3315,11 @@ fn ensure_macos(
     host: &str,
     platform: &str,
     sysroot: &Path,
-    dsymutil: &Path,
+    dsymutil: Option<&Path>,
     compiler_rt: &Path,
     deployment_target: &str,
 ) -> Result<MacosRuntime> {
+    let include_metal = host.ends_with("-apple-darwin");
     let asset = crate::zig::asset(host)?;
     let zig = ensure_zig_executable(store, host)?;
     let sdk = pinned_macos_tool(
@@ -3320,15 +3331,20 @@ fn ensure_macos(
         crate::macos::SDK_ARCHIVE_ROOT,
     )?;
     crate::macos::validate_sdk(&sdk)?;
-    let metal = pinned_macos_tool(
-        store,
-        "metal",
-        crate::METAL_XCODE_BUILD,
-        crate::macos::metal_url(),
-        crate::macos::metal_expected_sha256(),
-        ".",
-    )?;
-    crate::macos::validate_metal(&metal)?;
+    let metal = if include_metal {
+        let metal = pinned_macos_tool(
+            store,
+            "metal",
+            crate::METAL_XCODE_BUILD,
+            crate::macos::metal_url(),
+            crate::macos::metal_expected_sha256(),
+            ".",
+        )?;
+        crate::macos::validate_metal(&metal)?;
+        Some(metal)
+    } else {
+        None
+    };
     let linker = sysroot.join(format!("lib/rustlib/{host}/bin/gcc-ld/ld64.lld"));
     anyhow::ensure!(
         linker.is_file(),
@@ -3345,7 +3361,7 @@ fn ensure_macos(
         sdk,
         metal,
         linker,
-        dsymutil: dsymutil.to_path_buf(),
+        dsymutil: dsymutil.map(Path::to_path_buf),
         compiler_rt: compiler_rt.to_path_buf(),
         arch: arch.into(),
         deployment_target: deployment_target.into(),
@@ -3360,6 +3376,11 @@ fn ensure_macos(
     // The linker is in the pinned Rust distribution named by config.linker.
     // Its path is already in contents; hashing its bytes on every build adds
     // no useful identity.
+    let metal_identity = if include_metal {
+        crate::METAL_XCODE_BUILD
+    } else {
+        ""
+    };
     let identity = wrapper_identity(
         TOOL_VERSION,
         (
@@ -3367,12 +3388,19 @@ fn ensure_macos(
             crate::macos::DRIVER_VERSION,
             asset.sha256,
             crate::macos::SDK_SHA256,
-            crate::METAL_XCODE_BUILD,
+            metal_identity,
         ),
     )?;
     let directory = wrapper_directory(store, "macos-wrappers", &identity)?;
     let logical_directory = logical_wrapper_directory(store, "macos-wrappers", &identity);
-    if !directory.join(crate::macos::CONFIG_FILE).exists() {
+    let cross_cmake = !include_metal;
+    let cmake_toolchain = cross_cmake.then(|| directory.join("toolchain.cmake"));
+    let wrapper_complete = |dir: &Path| {
+        dir.join("driver").is_file()
+            && dir.join(crate::macos::CONFIG_FILE).is_file()
+            && (!cross_cmake || dir.join("toolchain.cmake").is_file())
+    };
+    if !wrapper_complete(&directory) {
         let staging = store.tmp_path("macos-wrappers");
         fs::create_dir_all(&staging)?;
         let driver = std::env::current_exe()?.canonicalize()?;
@@ -3381,9 +3409,27 @@ fn ensure_macos(
             crate::platform::symlink("driver", staging.join(tool))?;
         }
         fs::write(staging.join(crate::macos::CONFIG_FILE), contents)?;
+        if cross_cmake {
+            let cmake_contents = format!(
+                "set(CMAKE_SYSTEM_NAME Darwin)\n\
+                 set(CMAKE_SYSTEM_PROCESSOR {arch})\n\
+                 set(CMAKE_OSX_SYSROOT \"{}\")\n\
+                 set(CMAKE_OSX_DEPLOYMENT_TARGET \"{deployment_target}\")\n\
+                 set(CMAKE_C_COMPILER \"{}\")\n\
+                 set(CMAKE_CXX_COMPILER \"{}\")\n\
+                 set(CMAKE_AR \"{}\")\n\
+                 set(CMAKE_RANLIB \"{}\")\n",
+                config.sdk.display(),
+                directory.join("cc").display(),
+                directory.join("c++").display(),
+                directory.join("ar").display(),
+                directory.join("ranlib").display(),
+            );
+            fs::write(staging.join("toolchain.cmake"), cmake_contents)?;
+        }
         match fs::rename(&staging, &directory) {
             Ok(()) => {}
-            Err(_) if directory.join(crate::macos::CONFIG_FILE).is_file() => {
+            Err(_) if wrapper_complete(&directory) => {
                 fs::remove_dir_all(staging)?;
             }
             Err(error) => return Err(error).context("publishing macOS wrappers"),
@@ -3396,8 +3442,99 @@ fn ensure_macos(
         logical_directory,
         config,
         bindgen_args,
+        cmake_toolchain,
         identity,
     })
+}
+
+/// Provision Darwin's target compiler-runtime archives (`libclang_rt.osx.a`) on
+/// non-macOS hosts by extracting only `lib/clang/*/lib/darwin/*` from the
+/// already-published macOS `llvm-tools` archive into a digest-keyed store dir.
+fn ensure_darwin_compiler_rt(store: &Store) -> Result<PathBuf> {
+    let expected = crate::libclang::expected_sha256("aarch64-apple-darwin");
+    let suffix = expected
+        .map(|sha| &sha[..sha.len().min(12)])
+        .unwrap_or("unverified");
+    let dest = store.root.join("tools").join(format!(
+        "llvm-tools-{}-darwin-rt-{suffix}",
+        crate::zig::VERSION
+    ));
+    let complete = |root: &Path| {
+        crate::libclang::compiler_rt_dir(root)
+            .is_ok_and(|dir| dir.join("libclang_rt.osx.a").is_file())
+    };
+    if complete(&dest) {
+        touch_tool_marker(&dest);
+        return crate::libclang::compiler_rt_dir(&dest);
+    }
+    status!(
+        "Installing",
+        "Darwin compiler-rt for Zig {}",
+        crate::zig::VERSION
+    );
+    let work = store.tmp_path("darwin-compiler-rt");
+    let unpack = work.join("unpack");
+    fs::create_dir_all(&unpack)?;
+    let archive = work.join("archive");
+    let archive_url = crate::libclang::url("aarch64-apple-darwin")?;
+    let st = crate::curl()
+        .args(["-sSfL", "-o"])
+        .arg(&archive)
+        .arg(&archive_url)
+        .status()?;
+    if !st.success() {
+        bail!("downloading Darwin compiler-rt archive failed: {archive_url}");
+    }
+    if let Some(expected) = expected {
+        let actual = crate::store::sha256_file(&archive)?;
+        if actual != expected {
+            bail!(
+                "sha256 mismatch for Darwin compiler-rt: pin is {expected}, archive is {actual} \
+                 (from {archive_url})"
+            );
+        }
+    }
+    let file = fs::File::open(&archive)?;
+    let decoder = zstd::stream::read::Decoder::new(file)
+        .with_context(|| format!("opening zstd stream for {archive_url}"))?;
+    let mut tar_archive = tar::Archive::new(decoder);
+    for entry in tar_archive.entries()? {
+        let mut entry = entry?;
+        let raw_path = entry.path()?.into_owned();
+        let relative = raw_path.strip_prefix("./").unwrap_or(&raw_path);
+        let mut components = relative.components();
+        let is_darwin_rt = matches!(
+            (
+                components.next(),
+                components.next(),
+                components.next(),
+                components.next(),
+                components.next(),
+            ),
+            (
+                Some(std::path::Component::Normal(lib)),
+                Some(std::path::Component::Normal(clang)),
+                Some(std::path::Component::Normal(_major)),
+                Some(std::path::Component::Normal(sub_lib)),
+                Some(std::path::Component::Normal(darwin)),
+            ) if lib == "lib" && clang == "clang" && sub_lib == "lib" && darwin == "darwin"
+        );
+        if is_darwin_rt && entry.header().entry_type().is_file() {
+            entry.unpack_in(&unpack)?;
+        }
+    }
+    if !complete(&unpack) {
+        bail!("Darwin compiler-rt archive is missing libclang_rt.osx.a (from {archive_url})");
+    }
+    fs::create_dir_all(dest.parent().unwrap())?;
+    match fs::rename(&unpack, &dest) {
+        Ok(()) => {}
+        Err(_) if complete(&dest) => {}
+        Err(e) => return Err(e).context("publishing Darwin compiler-rt"),
+    }
+    touch_tool_marker(&dest);
+    fs::remove_dir_all(&work).ok();
+    crate::libclang::compiler_rt_dir(&dest)
 }
 
 fn ensure_zig_executable(store: &Store, host: &str) -> Result<PathBuf> {
@@ -4312,7 +4449,13 @@ fn select_toolchain(
     let source = ToolchainSource::for_build()?;
     if source == ToolchainSource::Supplied || host_platform == HostPlatform::Linux {
         if let Some(target) = target.filter(|target| *target != host) {
-            if crate::zig::target(target)?.is_none() {
+            // The pinned macOS llvm-tools archive only ships arm64
+            // `libclang_rt.osx.a`, so reject x86_64-apple-darwin from Linux
+            // until a universal or x86_64 Darwin compiler-rt archive exists.
+            let supported_managed_darwin = source == ToolchainSource::Managed
+                && host_platform == HostPlatform::Linux
+                && target == "aarch64-apple-darwin";
+            if crate::zig::target(target)?.is_none() && !supported_managed_darwin {
                 bail!("toolchain does not support target {target} from host {host}; select a supported Zig target");
             }
         }
@@ -5584,7 +5727,8 @@ fn build_inner(
             .trim()
             .to_string();
         (rust.version.clone(), host)
-    } else if zig_target.is_some()
+    } else if (zig_target.is_some()
+        || (host_platform == HostPlatform::Linux && toolchain_source == ToolchainSource::Managed))
         && (channel.starts_with("nightly-") || channel.starts_with("beta-"))
     {
         // A dated channel does not tell us the semver release required by
@@ -6295,8 +6439,12 @@ fn build_inner(
     let mut zig_runtime = zig_target
         .as_deref()
         .or_else(|| {
-            (host_platform == HostPlatform::Linux && toolchain_source == ToolchainSource::Managed)
-                .then_some(host_guess.as_str())
+            (host_platform == HostPlatform::Linux
+                && toolchain_source == ToolchainSource::Managed
+                && target
+                    .as_deref()
+                    .is_none_or(|t| !t.ends_with("-apple-darwin")))
+            .then_some(host_guess.as_str())
         })
         .map(|target| ensure_zig(&store, &host_guess, target, &corgi_toml.libraries))
         .transpose()?;
@@ -6346,10 +6494,37 @@ fn build_inner(
                         }
                     }
                 }
+                let darwin = if let Some(darwin_target) =
+                    target.as_deref().filter(|t| t.ends_with("-apple-darwin"))
+                {
+                    let compiler_rt = ensure_darwin_compiler_rt(&store)?;
+                    let deployment = config_env
+                        .iter()
+                        .find(|(name, _)| name == "MACOSX_DEPLOYMENT_TARGET")
+                        .map(|(_, value)| value.as_str())
+                        .unwrap_or(crate::macos::DEFAULT_DEPLOYMENT_TARGET);
+                    let pinned_dsymutil = llvm_tools
+                        .as_deref()
+                        .map(|root| root.join(crate::libclang::DSYMUTIL_RELATIVE))
+                        .filter(|path| path.is_file());
+                    let darwin = ensure_macos(
+                        &store,
+                        &host,
+                        darwin_target,
+                        &rust_toolchain,
+                        pinned_dsymutil.as_deref(),
+                        &compiler_rt,
+                        deployment,
+                    )?;
+                    Some(Box::new(darwin))
+                } else {
+                    None
+                };
                 ResolvedToolchain::ManagedLinux {
                     runtime,
                     host_dependencies,
                     libclang_path: libclang,
+                    darwin,
                 }
             }
         },
@@ -11481,14 +11656,15 @@ fn compile(
     if let Some(d) = &incr_dir {
         writes.push(d.as_path());
     }
-    if let Some(zig) = &ctx.zig {
+    let zig_runtime = ctx.zig.as_ref().or_else(|| ctx.toolchain.linux_runtime());
+    if let Some(zig) = zig_runtime {
         writes.push(zig.global_cache.as_path());
     }
     let mut cmd = sandboxed_command(ctx, executor, &reads, &writes)?;
     cmd.current_dir(compile_dir);
     cmd.env_clear();
     cmd.env("TMPDIR", &scratch);
-    if let Some(zig) = &ctx.zig {
+    if let Some(zig) = zig_runtime {
         let zig_local_cache = scratch.join("zig-local-cache");
         fs::create_dir_all(&zig_local_cache)?;
         if let Some(version) = ctx
@@ -11574,14 +11750,23 @@ fn compile(
         }
     }
     if let Some(runtime) = ctx.toolchain.darwin_runtime(unit_platform) {
-        cmd.arg("-C").arg(format!(
-            "linker={}",
-            runtime.directory.join("rust-linker").display()
-        ));
-        cmd.envs(runtime.environment());
+        if is_linking(ctx, uidx) {
+            cmd.arg("-C").arg(format!(
+                "linker={}",
+                runtime.directory.join("rust-linker").display()
+            ));
+            cmd.envs(runtime.environment());
+        } else {
+            cmd.env(
+                "MACOSX_DEPLOYMENT_TARGET",
+                &runtime.config.deployment_target,
+            );
+        }
     }
     if let Some(runtime) = ctx.toolchain.linux_runtime() {
-        if unit.host || ctx.target.is_none() || ctx.zig.is_none() {
+        if ctx.toolchain.darwin_runtime(unit_platform).is_none()
+            && (unit.host || ctx.target.is_none() || ctx.zig.is_none())
+        {
             cmd.arg("-C")
                 .arg(format!("linker={}", runtime.cc.display()));
         }
@@ -11923,16 +12108,28 @@ fn build_script_environment<'a>(
     if let ResolvedToolchain::ManagedDarwin(managed) = &ctx.toolchain {
         env.extend(managed.build_script_environment(&platform, &ctx.host, purpose));
     }
-    if let Some(runtime) = ctx.toolchain.linux_runtime() {
-        env.extend(runtime.build_script_environment(purpose));
-        if let ResolvedToolchain::ManagedLinux {
-            libclang_path: Some(path),
+    let target_darwin = match &ctx.toolchain {
+        ResolvedToolchain::ManagedLinux {
+            runtime,
+            libclang_path,
+            darwin,
             ..
-        } = &ctx.toolchain
-        {
-            env.push(("LIBCLANG_PATH".into(), path.clone()));
+        } => {
+            if let Some(path) = libclang_path {
+                env.push(("LIBCLANG_PATH".into(), path.clone()));
+            }
+            if let Some(darwin) = darwin
+                .as_deref()
+                .filter(|darwin| !unit.host && darwin.platform == platform)
+            {
+                Some((runtime, darwin))
+            } else {
+                env.extend(runtime.build_script_environment(purpose));
+                None
+            }
         }
-    }
+        _ => None,
+    };
     // A supplied compiler belongs to the host. Target tools must take precedence,
     // including when only the glibc version differs from the host.
     let target_zig = ctx
@@ -11951,6 +12148,45 @@ fn build_script_environment<'a>(
         }
     }
     env.extend(ctx.config_env.iter().cloned());
+    if let Some((host_runtime, darwin)) = target_darwin {
+        env.retain(|(name, _)| name != "BINDGEN_EXTRA_CLANG_ARGS");
+        let host_directory = host_runtime.env_directory(purpose);
+        for (name, file) in [
+            ("HOST_CC", "cc"),
+            ("HOST_CXX", "c++"),
+            ("HOST_AR", "ar"),
+            ("HOST_RANLIB", "ranlib"),
+        ] {
+            env.push((name.into(), host_directory.join(file).display().to_string()));
+        }
+        env.extend(darwin.environment());
+        let darwin_directory = darwin.env_directory(purpose);
+        let target_environment = darwin.platform.replace('-', "_");
+        for (variable, tool) in [
+            ("CC", "cc"),
+            ("CXX", "c++"),
+            ("AR", "ar"),
+            ("RANLIB", "ranlib"),
+        ] {
+            env.push((
+                format!("{variable}_{target_environment}"),
+                darwin_directory.join(tool).display().to_string(),
+            ));
+        }
+        if darwin.cmake_toolchain.is_some() {
+            let toolchain = darwin_directory
+                .join("toolchain.cmake")
+                .display()
+                .to_string();
+            for name in [
+                "CMAKE_TOOLCHAIN_FILE",
+                "TARGET_CMAKE_TOOLCHAIN_FILE",
+                &format!("CMAKE_TOOLCHAIN_FILE_{target_environment}"),
+            ] {
+                env.push((name.to_string(), toolchain.clone()));
+            }
+        }
+    }
     if let Some((zig, target)) = target_zig {
         env.retain(|(name, _)| name != "BINDGEN_EXTRA_CLANG_ARGS");
         env.extend(zig.build_script_environment(purpose));
@@ -12134,15 +12370,16 @@ fn run_build_script(
     let mut unfinished = compiler_race::Staging(vec![final_parent.clone()]);
     let package_inputs = ctx.package_read_inputs(unit.pkg, PackageReadPhase::BuildScriptRun)?;
     let reads: Vec<&Path> = package_inputs.paths.iter().map(PathBuf::as_path).collect();
+    let zig_runtime = ctx.zig.as_ref().or_else(|| ctx.toolchain.linux_runtime());
     let mut writes: Vec<&Path> = vec![&final_parent, &scratch];
-    if let Some(zig) = &ctx.zig {
+    if let Some(zig) = zig_runtime {
         writes.push(zig.global_cache.as_path());
     }
     let mut cmd = sandboxed_command(ctx, &script_path.to_string_lossy(), &reads, &writes)?;
     cmd.current_dir(&pkg_root);
     cmd.env_clear();
     cmd.env("TMPDIR", &scratch);
-    if let Some(zig) = &ctx.zig {
+    if let Some(zig) = zig_runtime {
         let zig_local_cache = scratch.join("zig-local-cache");
         fs::create_dir_all(&zig_local_cache)?;
         if let Some(version) = ctx
@@ -12726,6 +12963,33 @@ mod build_platform_tests {
         assert_eq!(exec_v2["CC"], "/store/tools/macos-wrappers-binary-v2/cc");
     }
 
+    #[test]
+    fn managed_linux_darwin_identity_includes_darwin_runtime_and_excludes_intel() {
+        let mut darwin = darwin_runtime("aarch64-apple-darwin", "/darwin");
+        darwin.config.metal = None;
+        darwin.config.dsymutil = None;
+        darwin.cmake_toolchain = Some("/darwin/toolchain.cmake".into());
+        let toolchain = ResolvedToolchain::ManagedLinux {
+            runtime: super::ZigRuntime {
+                directory: "/linux".into(),
+                logical_directory: "/linux".into(),
+                global_cache: "/store/tools/zig-cache".into(),
+                cc: "/linux/cc".into(),
+                bindgen_args: None,
+                use_zig_as_rust_linker: true,
+                identity: "linux-zig".into(),
+            },
+            host_dependencies: "host-deps".into(),
+            libclang_path: None,
+            darwin: Some(Box::new(darwin)),
+        };
+        assert!(toolchain.darwin_runtime("aarch64-apple-darwin").is_some());
+        assert!(toolchain.darwin_runtime("x86_64-apple-darwin").is_none());
+        let (identity, _) = toolchain.identity("1.98.1", "").unwrap();
+        assert!(identity.contains("macos: /darwin\n"));
+        assert!(identity.contains("host-deps"));
+    }
+
     fn darwin_runtime(platform: &str, directory: &str) -> MacosRuntime {
         let directory = Path::new(directory);
         MacosRuntime {
@@ -12735,14 +12999,15 @@ mod build_platform_tests {
             config: crate::macos::DriverConfig {
                 zig: "/zig".into(),
                 sdk: directory.join("sdk"),
-                metal: "/metal".into(),
+                metal: Some("/metal".into()),
                 linker: "/linker".into(),
-                dsymutil: "/dsymutil".into(),
+                dsymutil: Some("/dsymutil".into()),
                 compiler_rt: "/compiler-rt".into(),
                 arch: platform.split('-').next().unwrap().into(),
                 deployment_target: "14.0".into(),
             },
             bindgen_args: "-isysroot /sdk".into(),
+            cmake_toolchain: None,
             identity: directory.display().to_string(),
         }
     }

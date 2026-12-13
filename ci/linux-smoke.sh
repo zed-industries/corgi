@@ -93,6 +93,75 @@ done
 readelf -h "$temp_root/cross-target/aarch64-unknown-linux-gnu/debug/native-fixture" \
   | grep -q 'Machine:.*AArch64'
 
+# Cross-compiling from Linux to macOS uses the pinned macOS SDK, Zig clang,
+# Rust's ld64.lld, and Darwin compiler-rt without host Xcode or Metal.
+darwin_fixture="$temp_root/darwin-fixture"
+mkdir -p "$darwin_fixture/src"
+cp rust-toolchain.toml "$darwin_fixture/"
+cat > "$darwin_fixture/Cargo.toml" <<'EOF'
+[package]
+name = "darwin-fixture"
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+strip = "symbols"
+EOF
+cat > "$darwin_fixture/corgi.toml" <<'EOF'
+[extra-inputs]
+darwin-fixture = ["answer.c"]
+EOF
+cat > "$darwin_fixture/answer.c" <<'EOF'
+#include <stdint.h>
+int32_t darwin_answer(void) { return 42; }
+EOF
+cat > "$darwin_fixture/build.rs" <<'EOF'
+use std::{env, path::PathBuf, process::Command};
+
+fn main() {
+    assert!(env::var_os("SDKROOT").is_some());
+    let sdk = Command::new("xcrun")
+        .args(["--sdk", "macosx", "--show-sdk-version"])
+        .output()
+        .unwrap();
+    assert!(sdk.status.success(), "{}", String::from_utf8_lossy(&sdk.stderr));
+    let object = PathBuf::from(env::var("OUT_DIR").unwrap()).join("answer.o");
+    assert!(Command::new(env::var("CC").unwrap())
+        .args(["-c", "answer.c", "-o"])
+        .arg(&object)
+        .status()
+        .unwrap()
+        .success());
+    println!("cargo::rustc-link-arg={}", object.display());
+}
+EOF
+cat > "$darwin_fixture/src/main.rs" <<'EOF'
+unsafe extern "C" {
+    fn darwin_answer() -> i32;
+}
+
+fn main() {
+    println!("{}", unsafe { darwin_answer() });
+}
+EOF
+
+cargo generate-lockfile --offline --manifest-path "$darwin_fixture/Cargo.toml"
+for profile_flag in "" "--release"; do
+  (cd "$darwin_fixture" && "$self_bin" build \
+    --target aarch64-apple-darwin \
+    ${profile_flag:+$profile_flag} \
+    --target-dir "$temp_root/darwin-target")
+done
+for profile_dir in debug release; do
+  python3 - "$temp_root/darwin-target/aarch64-apple-darwin/$profile_dir/darwin-fixture" <<'EOF'
+import pathlib, struct, sys
+data = pathlib.Path(sys.argv[1]).read_bytes()
+magic, cputype = struct.unpack_from("<II", data, 0)
+assert magic == 0xFEEDFACF, f"expected 64-bit Mach-O magic, got {magic:#x}"
+assert cputype == 0x0100000C, f"expected ARM64 cputype, got {cputype:#x}"
+EOF
+done
+
 # A declared [libraries] sysroot: the build script finds zlib through Corgi's
 # pkg-config and the link resolves -lz from the sysroot. zlib1g-dev's libz.so
 # is an absolute symlink, so this also covers rewriting it into the sysroot.

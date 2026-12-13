@@ -62,6 +62,28 @@ jobs:
           PLATFORM: ${{ matrix.llvm_platform }}
         run: ./ci/build-libclang.sh
 
+      # Linux releases also cross-compile to aarch64-apple-darwin using the
+      # Darwin compiler-rt slice from the published macOS llvm-tools archive.
+      # Export its published sha256 pin so Linux release binaries verify it.
+      - name: Export macOS llvm-tools sha256 pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          zig_version="$(sed -n 's/^pub const VERSION: &str = "\([^"]*\)";/\1/p' src/zig.rs | head -n1)"
+          tag="llvm-tools-${zig_version}"
+          sidecar="$(gh release view "$tag" -R "$RELEASE_REPO" \
+            --json assets,isDraft \
+            --jq 'select(.isDraft | not) | .assets[] | select(.name == "llvm-tools-macos-arm64.tar.zst.sha256") | .url')"
+          test -n "$sidecar" || {
+            echo "published release ${tag} is missing llvm-tools-macos-arm64.tar.zst.sha256; run prepare-toolchain-assets.yml first" >&2
+            exit 1
+          }
+          digest="$(gh api "$sidecar" -H 'Accept: application/octet-stream' | cut -d' ' -f1)"
+          test "${#digest}" -eq 64 || { echo "published macOS llvm-tools sha256 is malformed" >&2; exit 1; }
+          printf 'CORGI_LLVM_TOOLS_SHA256=%s\n' "$digest" >> "$GITHUB_ENV"
+
       - name: Build Corgi
         run: |
           rustup set profile minimal
@@ -94,9 +116,10 @@ jobs:
 
           tar -xzf "dist/${asset}" -C dist/verify
           test "$(dist/verify/corgi --version)" = "corgi ${VERSION}"
-          # corgi.toml must forward the pin; without it the binary would
-          # download llvm-tools unverified.
+          # corgi.toml must forward both pins; without them the binary would
+          # download Linux llvm-tools or Darwin compiler-rt unverified.
           grep -qF "$llvm_sha256" dist/verify/corgi
+          grep -qF "$CORGI_LLVM_TOOLS_SHA256" dist/verify/corgi
 
       - uses: actions/upload-artifact@v4
         with:

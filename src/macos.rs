@@ -125,15 +125,16 @@ pub fn validate_metal(path: &Path) -> Result<()> {
 pub struct DriverConfig {
     pub zig: PathBuf,
     pub sdk: PathBuf,
-    /// Extracted archive root, containing `bin` and `lib`.
-    pub metal: PathBuf,
+    /// Extracted archive root, containing `bin` and `lib`. Absent on non-macOS hosts.
+    pub metal: Option<PathBuf>,
     /// Rust's bundled `gcc-ld/ld64.lld`, not the host linker.
     pub linker: PathBuf,
     /// Pinned `dsymutil`, the tool Clang runs to preserve DWARF when it compiles
     /// a source straight to an executable in one command (a shape cc-rs feature
     /// probes use). Reached through the driver's own PATH lookup for the bare
-    /// name, so the ambient `/usr/bin/dsymutil` is never consulted.
-    pub dsymutil: PathBuf,
+    /// name, so the ambient `/usr/bin/dsymutil` is never consulted. Absent on
+    /// hosts whose pinned `llvm-tools` archive does not carry `dsymutil`.
+    pub dsymutil: Option<PathBuf>,
     /// Directory holding the Mach-O compiler-runtime archives (e.g.
     /// `libclang_rt.osx.a`). Zig synthesizes compiler-rt instead of shipping
     /// these, so a crate that links `-lclang_rt.osx` needs this search path;
@@ -251,7 +252,7 @@ fn plan(
             // Clang resolves `dsymutil` by bare name through PATH. Point it at
             // the pinned copy so a compile-to-image with -g never falls back to
             // the ambient /usr/bin/dsymutil.
-            if let Some(bin) = config.dsymutil.parent() {
+            if let Some(bin) = config.dsymutil.as_deref().and_then(Path::parent) {
                 command.env("PATH", bin);
             }
             if matches!(tool, "c++" | "clang++") {
@@ -294,7 +295,11 @@ fn plan(
             command
         }
         "metal" | "metallib" => {
-            let mut command = Command::new(config.metal.join("bin").join(tool));
+            let metal = config
+                .metal
+                .as_ref()
+                .context("pinned Metal compiler is only available on macOS hosts")?;
+            let mut command = Command::new(metal.join("bin").join(tool));
             if tool == "metal" {
                 config.target()?;
                 let root = std::env::var_os("CARGO_MANIFEST_DIR")
@@ -378,7 +383,10 @@ fn xcrun(config: &DriverConfig, directory: &Path, args: &[OsString]) -> Result<I
                     .next()
                     .and_then(|name| name.to_str())
                     .context("missing xcrun tool")?;
-                if !WRAPPERS.contains(&tool) || tool == "xcrun" {
+                if !WRAPPERS.contains(&tool)
+                    || tool == "xcrun"
+                    || (matches!(tool, "metal" | "metallib") && config.metal.is_none())
+                {
                     bail!("xcrun cannot resolve unpinned tool `{tool}`");
                 }
                 return Ok(Invocation::Print(
@@ -495,13 +503,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn non_macos_host_config_allows_cc_and_sdk_queries_without_metal_or_dsymutil() {
+        let mut config = config();
+        config.metal = None;
+        config.dsymutil = None;
+        let Invocation::Print(version) = plan(
+            &config,
+            Path::new("/wrappers"),
+            "xcrun",
+            &strings(&["--sdk", "macosx", "--show-sdk-version"]),
+        )
+        .unwrap() else {
+            panic!("expected sdk version")
+        };
+        assert_eq!(version, SDK_VERSION);
+        assert!(plan(
+            &config,
+            Path::new("/wrappers"),
+            "xcrun",
+            &strings(&["-sdk", "macosx", "--find", "metal"]),
+        )
+        .is_err());
+        assert!(plan(
+            &config,
+            Path::new("/wrappers"),
+            "xcrun",
+            &strings(&["-sdk", "macosx", "metal", "-c", "shader.metal"]),
+        )
+        .is_err());
+        let Invocation::Command(command) = plan(
+            &config,
+            Path::new("/wrappers"),
+            "cc",
+            &strings(&["-c", "hello.c"]),
+        )
+        .unwrap() else {
+            panic!("expected command")
+        };
+        assert_eq!(command.get_program(), "/zig");
+    }
+
     fn config() -> DriverConfig {
         DriverConfig {
             zig: "/zig".into(),
             sdk: "/sdk".into(),
-            metal: "/metal".into(),
+            metal: Some("/metal".into()),
             linker: "/ld64.lld".into(),
-            dsymutil: "/llvm-tools/bin/dsymutil".into(),
+            dsymutil: Some("/llvm-tools/bin/dsymutil".into()),
             compiler_rt: "/llvm-tools/lib/clang/21/lib/darwin".into(),
             arch: "aarch64".into(),
             deployment_target: "13.0".into(),
