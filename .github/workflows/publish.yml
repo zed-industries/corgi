@@ -19,11 +19,13 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-24.04
+            runner: namespace-profile-delta-small;overrides.cache-tag=corgi-linux
+            use_namespace_cache: true
             llvm_platform: linux-x64
             llvm_sha256_variable: CORGI_LLVM_TOOLS_SHA256_LINUX_X64
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
+            use_namespace_cache: false
             llvm_platform: linux-arm64
             llvm_sha256_variable: CORGI_LLVM_TOOLS_SHA256_LINUX_ARM64
     runs-on: ${{ matrix.runner }}
@@ -33,6 +35,13 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      - name: Cache Rust dependencies
+        if: matrix.use_namespace_cache
+        uses: namespacelabs/nscloud-cache-action@v1
+        with:
+          cache: rust
+          path: ~/.rustup
 
       - name: Verify release tag
         id: version
@@ -49,7 +58,9 @@ jobs:
           sudo apt-get install -y bubblewrap zstd
           # Ubuntu 24.04's AppArmor policy blocks unprivileged user namespaces.
           # This runner is ephemeral; Corgi still requires Bubblewrap's sandbox.
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
 
       # Corgi provisions these llvm-tools (libclang plus the libstdc++ it
       # links) when a Linux build uses bindgen. The script is idempotent and
@@ -109,13 +120,23 @@ jobs:
   publish:
     name: Publish Corgi
     needs: build-linux
-    runs-on: macos-15
+    runs-on:
+      - namespace-profile-mac-ex;overrides.cache-tag=corgi-macos
+    timeout-minutes: 45
+    env:
+      CORGI_STORE: /Volumes/cache/corgi
 
     steps:
       - name: Check out source
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      - name: Cache Rust dependencies
+        uses: namespacelabs/nscloud-cache-action@v1
+        with:
+          cache: rust
+          path: ~/.rustup
 
       - uses: actions/setup-python@v6
         with:

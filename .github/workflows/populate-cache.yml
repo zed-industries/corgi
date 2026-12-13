@@ -1,18 +1,24 @@
 name: Populate Corgi build cache
 
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   build-cache:
-    runs-on: macos-15
+    runs-on:
+      - namespace-profile-mac-ex;overrides.cache-tag=corgi-macos
+    timeout-minutes: 45
+    env:
+      CORGI_STORE: /Volumes/cache/corgi
     steps:
-      - uses: actions/checkout@v6
+      - uses: namespacelabs/nscloud-checkout-action@445c25d7009680597d73eb03c4e1cd5be522ed73 # v9.0.0
+      - uses: namespacelabs/nscloud-cache-action@v1
+        with:
+          cache: rust
+          path: ~/.rustup
       - name: Install stable Rust
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
