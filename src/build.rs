@@ -72,7 +72,7 @@ mod remote_cache;
 // resolved by cargo (see meta::UgProfile). The resolved flags are part
 // of every action key, and the store is append-only, so profiles
 // coexist and never evict each other. Deliberate divergences:
-// - lto is not supported yet (warned once, built without);
+// - standalone staticlib-only roots currently compile as `lib` (no LTO);
 // - darwin linking units always get split-debuginfo=unpacked, whatever
 //   the profile says: their DWARF stays in cached object files exported
 //   alongside the binary under the relative paths its debug map names;
@@ -1433,7 +1433,90 @@ fn compile_identity(ctx: &Ctx, uidx: usize) -> (String, String, String) {
     (crate_name, crate_type, source)
 }
 
-fn effective_profile_flags(unit: &Unit, checked: bool) -> Vec<String> {
+fn is_host_tool_unit(unit: &Unit, cross_compiling: bool) -> bool {
+    matches!(unit.kind, Kind::Bsc | Kind::Bsr | Kind::TestRun)
+        || unit.target.kind.iter().any(|kind| kind == "proc-macro")
+        || (cross_compiling && unit.host)
+}
+
+fn resolved_lto_flag(lto: &str) -> Option<&'static str> {
+    match lto {
+        "thin" => Some("thin"),
+        "fat" | "true" | "yes" | "y" | "on" => Some("fat"),
+        _ => None,
+    }
+}
+
+fn unit_applies_lto(unit: &Unit, checked: bool, cross_compiling: bool) -> Option<&'static str> {
+    if checked || is_host_tool_unit(unit, cross_compiling) {
+        return None;
+    }
+    let flag = resolved_lto_flag(&unit.profile.lto)?;
+    match unit.kind {
+        Kind::Bin | Kind::Test => Some(flag),
+        Kind::Lib => {
+            let crate_type = unit_crate_type(unit);
+            crate_type
+                .split(',')
+                .all(|kind| matches!(kind, "cdylib" | "staticlib"))
+                .then_some(flag)
+        }
+        Kind::Bsc | Kind::Bsr | Kind::TestRun => None,
+    }
+}
+
+fn plan_lto(
+    units: &[Unit],
+    check_mode: &[bool],
+    cross_compiling: bool,
+) -> (Vec<Option<&'static str>>, Vec<bool>) {
+    let lto_modes: Vec<Option<&'static str>> = units
+        .iter()
+        .enumerate()
+        .map(|(index, unit)| unit_applies_lto(unit, check_mode[index], cross_compiling))
+        .collect();
+    let mut embed_bitcode = vec![false; units.len()];
+    let mut stack = Vec::new();
+    for (index, unit) in units.iter().enumerate() {
+        let seeds_bitcode = lto_modes[index].is_some()
+            || (!check_mode[index]
+                && unit.is_root
+                && matches!(unit.kind, Kind::Lib)
+                && !is_host_tool_unit(unit, cross_compiling)
+                && resolved_lto_flag(&unit.profile.lto).is_some());
+        if seeds_bitcode {
+            embed_bitcode[index] = true;
+            stack.push(index);
+        }
+    }
+    while let Some(index) = stack.pop() {
+        for dep in &units[index].deps {
+            if !matches!(dep.role, DependencyRole::Extern(_)) {
+                continue;
+            }
+            let dep_unit = &units[dep.unit];
+            if dep_unit.host != units[index].host
+                || check_mode[dep.unit]
+                || !matches!(dep_unit.kind, Kind::Lib)
+                || unit_crate_type(dep_unit) == "proc-macro"
+            {
+                continue;
+            }
+            if !embed_bitcode[dep.unit] {
+                embed_bitcode[dep.unit] = true;
+                stack.push(dep.unit);
+            }
+        }
+    }
+    (lto_modes, embed_bitcode)
+}
+
+fn effective_profile_flags(
+    unit: &Unit,
+    checked: bool,
+    lto_mode: Option<&str>,
+    embed_bitcode: bool,
+) -> Vec<String> {
     if matches!(unit.kind, Kind::Bsr | Kind::TestRun) {
         return Vec::new();
     }
@@ -1466,8 +1549,20 @@ fn effective_profile_flags(unit: &Unit, checked: bool) -> Vec<String> {
         ),
         format!("-Cdebuginfo={debuginfo}"),
         format!("-Cstrip={}", profile.strip_flag()),
-        "-Cembed-bitcode=no".to_string(),
+        format!(
+            "-Cembed-bitcode={}",
+            if embed_bitcode { "yes" } else { "no" }
+        ),
     ];
+    if let Some(mode) = lto_mode {
+        flags.push(format!("-Clto={mode}"));
+    } else if !checked
+        && profile.lto == "off"
+        && !matches!(unit.kind, Kind::Bsc)
+        && !unit.target.kind.iter().any(|kind| kind == "proc-macro")
+    {
+        flags.push("-Clto=off".to_string());
+    }
     if let Some(units) = profile.codegen_units {
         flags.push(format!("-Ccodegen-units={units}"));
     }
@@ -6070,10 +6165,13 @@ fn build_inner(
         check_mode = (0..units.len()).map(|i| !codegen[i]).collect();
     }
     let logical_pkg_ids = logical_package_ids(&meta)?;
+    let (lto_modes, embed_bitcode) = plan_lto(&units, &check_mode, target.is_some());
     let profile_flags = units
         .iter()
         .enumerate()
-        .map(|(i, unit)| effective_profile_flags(unit, check_mode[i]))
+        .map(|(i, unit)| {
+            effective_profile_flags(unit, check_mode[i], lto_modes[i], embed_bitcode[i])
+        })
         .collect::<Vec<_>>();
     let incremental = units
         .iter()
@@ -6151,8 +6249,11 @@ fn build_inner(
             .collect()
     };
     // One-shot warnings for profile settings we deliberately don't honor.
-    if units.iter().any(|u| u.profile.lto_enabled()) {
-        eprintln!("corgi warning: profile requests lto; not supported yet, building without");
+    if units
+        .iter()
+        .any(|u| u.profile.lto_enabled() && resolved_lto_flag(&u.profile.lto).is_none())
+    {
+        eprintln!("corgi warning: profile requests unsupported lto mode; building without");
     }
     if units.iter().any(|u| u.profile.rpath) {
         eprintln!("corgi warning: profile requests rpath; ignored");
@@ -10703,6 +10804,184 @@ mod tool_scope_tests {
         assert!(tool.is_visible_to("terminal", "x86_64-unknown-linux-gnu"));
         assert!(!tool.is_visible_to("terminal", "aarch64-apple-darwin"));
         assert!(!tool.is_visible_to("other", "x86_64-unknown-linux-gnu"));
+    }
+}
+
+#[cfg(test)]
+mod lto_tests {
+    use super::{
+        effective_profile_flags, plan_lto, resolved_lto_flag, DependencyRole, Kind, Unit, UnitDep,
+    };
+    use crate::meta::{Target, UgProfile};
+
+    #[test]
+    fn lto_plans_transitive_bitcode_and_excludes_host_tools() {
+        let release_lto = UgProfile {
+            opt_level: "3".into(),
+            lto: "thin".into(),
+            ..Default::default()
+        };
+
+        let target = |name: &str, kind: &str| Target {
+            name: name.into(),
+            kind: vec![kind.into()],
+            crate_types: vec![kind.into()],
+            src_path: "src/lib.rs".into(),
+            edition: "2024".into(),
+            required_features: vec![],
+        };
+
+        let units = vec![
+            // 0: transitive leaf library (depth 2)
+            Unit {
+                pkg: 0,
+                target: target("leaf_lib", "lib"),
+                kind: Kind::Lib,
+                features: vec![],
+                deps: vec![],
+                is_root: false,
+                host: false,
+                is_std: false,
+                profile: release_lto.clone(),
+                test_harness: true,
+            },
+            // 1: middle library depending on leaf_lib
+            Unit {
+                pkg: 1,
+                target: target("middle_lib", "lib"),
+                kind: Kind::Lib,
+                features: vec![],
+                deps: vec![UnitDep {
+                    unit: 0,
+                    role: DependencyRole::Extern("leaf_lib".into()),
+                }],
+                is_root: false,
+                host: false,
+                is_std: false,
+                profile: release_lto.clone(),
+                test_harness: true,
+            },
+            // 2: host proc-macro depended on by the bin
+            Unit {
+                pkg: 2,
+                target: target("macro_dep", "proc-macro"),
+                kind: Kind::Lib,
+                features: vec![],
+                deps: vec![],
+                is_root: false,
+                host: true,
+                is_std: false,
+                profile: release_lto.clone(),
+                test_harness: true,
+            },
+            // 3: target binary with thin LTO
+            Unit {
+                pkg: 3,
+                target: target("app", "bin"),
+                kind: Kind::Bin,
+                features: vec![],
+                deps: vec![
+                    UnitDep {
+                        unit: 1,
+                        role: DependencyRole::Extern("middle_lib".into()),
+                    },
+                    UnitDep {
+                        unit: 2,
+                        role: DependencyRole::Extern("macro_dep".into()),
+                    },
+                ],
+                is_root: true,
+                host: false,
+                is_std: false,
+                profile: release_lto.clone(),
+                test_harness: true,
+            },
+            // 4: proc-macro unit test harness (exempt from LTO even on native builds)
+            Unit {
+                pkg: 2,
+                target: target("macro_dep", "proc-macro"),
+                kind: Kind::Test,
+                features: vec![],
+                deps: vec![],
+                is_root: true,
+                host: true,
+                is_std: false,
+                profile: release_lto,
+                test_harness: true,
+            },
+        ];
+
+        let check_mode = vec![false; units.len()];
+        let (lto_modes, embed_bitcode) = plan_lto(&units, &check_mode, true);
+        assert_eq!(lto_modes, vec![None, None, None, Some("thin"), None]);
+        assert_eq!(embed_bitcode, vec![true, true, false, true, false]);
+
+        // Native builds mark every unit `host: true` (Cargo omits `platform`);
+        // target binaries and their transitive non-proc-macro deps still get LTO + bitcode,
+        // while proc-macro test harnesses remain exempt.
+        let mut native_units = units.clone();
+        for unit in &mut native_units {
+            unit.host = true;
+        }
+        let (native_modes, native_bitcode) = plan_lto(&native_units, &check_mode, false);
+        assert_eq!(native_modes, vec![None, None, None, Some("thin"), None]);
+        assert_eq!(native_bitcode, vec![true, true, false, true, false]);
+
+        let leaf_flags = effective_profile_flags(&units[0], false, lto_modes[0], embed_bitcode[0]);
+        assert!(leaf_flags.contains(&"-Cembed-bitcode=yes".to_string()));
+        assert!(!leaf_flags.iter().any(|flag| flag.starts_with("-Clto=")));
+
+        let macro_flags = effective_profile_flags(&units[2], false, lto_modes[2], embed_bitcode[2]);
+        assert!(macro_flags.contains(&"-Cembed-bitcode=no".to_string()));
+
+        let bin_flags = effective_profile_flags(&units[3], false, lto_modes[3], embed_bitcode[3]);
+        assert!(bin_flags.contains(&"-Cembed-bitcode=yes".to_string()));
+        assert!(bin_flags.contains(&"-Clto=thin".to_string()));
+
+        // Check mode suppresses both LTO and bitcode embedding.
+        let (checked_modes, checked_bitcode) =
+            plan_lto(&units, &[true, true, false, true, true], true);
+        assert_eq!(checked_modes, vec![None; units.len()]);
+        assert_eq!(checked_bitcode, vec![false; units.len()]);
+
+        // Pure cdylib gets LTO; mixed cdylib+rlib and standalone lib roots embed bitcode
+        // without passing -Clto; lto="off" passes -Clto=off on target units only.
+        let mut cdylib_only = units[0].clone();
+        cdylib_only.is_root = true;
+        cdylib_only.target.crate_types = vec!["cdylib".into()];
+        let mut cdylib_and_rlib = cdylib_only.clone();
+        cdylib_and_rlib.target.crate_types = vec!["cdylib".into(), "rlib".into()];
+        let mut standalone_lib = units[0].clone();
+        standalone_lib.is_root = true;
+        let mut lto_off = units[3].clone();
+        lto_off.deps.clear();
+        lto_off.profile.lto = "off".into();
+        let mut macro_off = units[2].clone();
+        macro_off.profile.lto = "off".into();
+        let edge_units = vec![
+            cdylib_only,
+            cdylib_and_rlib,
+            standalone_lib,
+            lto_off,
+            macro_off,
+        ];
+        let (edge_modes, edge_bitcode) = plan_lto(&edge_units, &[false; 5], true);
+        assert_eq!(edge_modes, vec![Some("thin"), None, None, None, None]);
+        assert_eq!(edge_bitcode, vec![true, true, true, false, false]);
+        let off_flags = effective_profile_flags(&edge_units[3], false, None, false);
+        assert!(off_flags.contains(&"-Clto=off".to_string()));
+        assert!(off_flags.contains(&"-Cembed-bitcode=no".to_string()));
+        let macro_off_flags = effective_profile_flags(&edge_units[4], false, None, false);
+        assert!(!macro_off_flags
+            .iter()
+            .any(|flag| flag.starts_with("-Clto=")));
+
+        assert_eq!(resolved_lto_flag("thin"), Some("thin"));
+        for fat_spelling in ["fat", "true", "yes", "y", "on"] {
+            assert_eq!(resolved_lto_flag(fat_spelling), Some("fat"));
+        }
+        assert_eq!(resolved_lto_flag("off"), None);
+        assert_eq!(resolved_lto_flag("false"), None);
     }
 }
 

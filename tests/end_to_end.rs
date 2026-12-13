@@ -5010,6 +5010,128 @@ fn cached_plan_relocates_external_repository_sources_to_the_current_checkout() {
     );
 }
 
+#[test]
+fn thin_lto_builds_and_runs_across_crate_boundaries() {
+    let directory = TestDirectory::new("thin-lto");
+    let workspace = directory.path.join("workspace");
+    let store = shared_store(&directory);
+    let leaf_pkg = format!("{}-leaf", directory.package_name);
+    let middle_pkg = format!("{}-middle", directory.package_name);
+    let app_pkg = format!("{}-app", directory.package_name);
+    let leaf_crate = leaf_pkg.replace('-', "_");
+    let middle_crate = middle_pkg.replace('-', "_");
+
+    fs::create_dir_all(workspace.join("leaf/src")).unwrap();
+    fs::create_dir_all(workspace.join("middle/src")).unwrap();
+    fs::create_dir_all(workspace.join("app/src")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"leaf\", \"middle\", \"app\"]\nresolver = \"2\"\n\n\
+         [profile.release]\nlto = \"thin\"\n\n\
+         [profile.no-lto]\ninherits = \"release\"\nlto = false\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("leaf/Cargo.toml"),
+        format!("[package]\nname = \"{leaf_pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+    )
+    .unwrap();
+    let run_id = directory
+        .path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    fs::write(
+        workspace.join("leaf/src/lib.rs"),
+        format!("pub fn answer() -> u32 {{ let _ = {run_id:?}; 42 }}\n"),
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("middle/Cargo.toml"),
+        format!(
+            "[package]\nname = \"{middle_pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [dependencies]\n{leaf_pkg} = {{ path = \"../leaf\" }}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("middle/src/lib.rs"),
+        format!("pub fn forward() -> u32 {{ {leaf_crate}::answer() }}\n"),
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("app/Cargo.toml"),
+        format!(
+            "[package]\nname = \"{app_pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [dependencies]\n{middle_pkg} = {{ path = \"../middle\" }}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("app/src/main.rs"),
+        format!("fn main() {{ println!(\"{{}}\", {middle_crate}::forward()); }}\n"),
+    )
+    .unwrap();
+
+    let run = invoke_corgi_with_store(&workspace, "run", ["-p", &app_pkg, "--release"], &store);
+    assert_success(&run, "corgi run --release with thin LTO");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !stderr.contains("unsupported lto mode"),
+        "thin LTO should not emit an unsupported LTO warning: {stderr}"
+    );
+    assert_eq!(String::from_utf8(run.stdout).unwrap(), "42\n");
+    let lto_report = report_for_workspace(&store, &workspace);
+    let lto_leaf = report_unit(&lto_report, &leaf_pkg, "compile");
+    let lto_middle = report_unit(&lto_report, &middle_pkg, "compile");
+    let lto_app = report_unit(&lto_report, &app_pkg, "compile");
+    assert!(lto_leaf["key"]["inputs"]["profile_flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|flag| flag == "-Cembed-bitcode=yes"));
+    assert!(lto_middle["key"]["inputs"]["profile_flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|flag| flag == "-Cembed-bitcode=yes"));
+    assert!(lto_app["key"]["inputs"]["profile_flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|flag| flag == "-Clto=thin"));
+
+    // Disabling LTO must produce distinct flags and keys for the binary (-Clto)
+    // and its transitive dependencies (-Cembed-bitcode=yes vs no).
+    let no_lto = invoke_corgi_with_store(
+        &workspace,
+        "build",
+        ["-p", &app_pkg, "--profile", "no-lto"],
+        &store,
+    );
+    assert_success(&no_lto, "corgi build with no-lto profile");
+    let no_lto_report = report_for_workspace(&store, &workspace);
+    let no_lto_leaf = report_unit(&no_lto_report, &leaf_pkg, "compile");
+    let no_lto_app = report_unit(&no_lto_report, &app_pkg, "compile");
+    assert!(no_lto_leaf["key"]["inputs"]["profile_flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|flag| flag == "-Cembed-bitcode=no"));
+    assert_ne!(lto_leaf["key"]["hash"], no_lto_leaf["key"]["hash"]);
+    assert_ne!(lto_app["key"]["hash"], no_lto_app["key"]["hash"]);
+
+    let cached =
+        invoke_corgi_with_store(&workspace, "build", ["-p", &app_pkg, "--release"], &store);
+    assert_success(&cached, "cached corgi build --release with thin LTO");
+    let cached_report = report_for_workspace(&store, &workspace);
+    assert_unit_cache(&cached_report, &app_pkg, "compile", &app_pkg, "hit");
+
+    let check = invoke_corgi_with_store(&workspace, "check", ["-p", &app_pkg, "--release"], &store);
+    assert_success(&check, "corgi check --release with thin LTO");
+}
+
 fn run_test_compile<const ARGUMENT_COUNT: usize>(
     fixture_name: &str,
     arguments: [&str; ARGUMENT_COUNT],
