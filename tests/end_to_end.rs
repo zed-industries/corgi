@@ -5132,6 +5132,162 @@ fn thin_lto_builds_and_runs_across_crate_boundaries() {
     assert_success(&check, "corgi check --release with thin LTO");
 }
 
+
+#[test]
+fn host_scoped_tools_select_the_matching_host_and_skip_others() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TestDirectory::new("host-scoped-tools");
+    let workspace = directory.path.join("workspace");
+    let store = shared_store(&directory);
+    let current_host = match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("aarch64", "macos") => "aarch64-apple-darwin",
+        ("x86_64", "macos") => "x86_64-apple-darwin",
+        ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
+        ("x86_64", "linux") => "x86_64-unknown-linux-gnu",
+        other => panic!("unexpected test host {other:?}"),
+    };
+    let other_host = if current_host == "aarch64-apple-darwin" {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        "aarch64-apple-darwin"
+    };
+
+    // Package a tiny executable tool archive and compute its real sha256.
+    let tool_stage = directory.path.join("tool-stage");
+    fs::create_dir_all(tool_stage.join("bin")).unwrap();
+    let script = tool_stage.join("bin/mytool");
+    fs::write(&script, "#!/bin/sh\nprintf 'hello-from-host-tool\\n'\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let archive = directory.path.join("mytool.tar.gz");
+    let tar = Command::new("tar")
+        .args(["-czf"])
+        .arg(&archive)
+        .arg("-C")
+        .arg(&tool_stage)
+        .arg("bin/mytool")
+        .output()
+        .unwrap();
+    assert_success(&tar, "tar mytool fixture");
+    let sha256_out = Command::new("python3")
+        .args([
+            "-c",
+            "import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())",
+        ])
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert_success(&sha256_out, "hash mytool fixture");
+    let sha256 = String::from_utf8(sha256_out.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Serve only the matching-host URL locally; forward everything else to the
+    // test suite's normal curl wrapper so unreachable URLs still fail.
+    let default_curl = std::env::var_os("CORGI_CURL").unwrap_or_else(|| {
+        std::env::current_dir()
+            .unwrap()
+            .join("tests/support/cached-curl.py")
+            .into_os_string()
+    });
+    let fake_curl = directory.path.join("fake-curl.sh");
+    fs::write(
+        &fake_curl,
+        format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             out=\"\"\n\
+             url=\"\"\n\
+             prev=\"\"\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$prev\" = \"-o\" ]; then\n\
+                 out=\"$arg\"\n\
+                 prev=\"\"\n\
+               elif [ \"$arg\" = \"-o\" ]; then\n\
+                 prev=\"-o\"\n\
+               else\n\
+                 case \"$arg\" in\n\
+                   http://*|https://*) url=\"$arg\" ;;\n\
+                 esac\n\
+               fi\n\
+             done\n\
+             if [ \"$url\" = \"https://example.invalid/mytool-current.tar.gz\" ]; then\n\
+               cp '{}' \"$out\"\n\
+               exit 0\n\
+             fi\n\
+             exec '{}' \"$@\"\n",
+            archive.display(),
+            PathBuf::from(default_curl).display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_curl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            directory.package_name
+        ),
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("corgi.toml"),
+        format!(
+            "[tools.mytool-current]\n\
+             version = \"{pkg}\"\n\
+             url = \"https://example.invalid/mytool-current.tar.gz\"\n\
+             sha256 = \"{sha256}\"\n\
+             bin = \"bin/mytool\"\n\
+             command = \"mytool\"\n\
+             env = \"MYTOOL_BIN\"\n\
+             hosts = [\"{current_host}\"]\n\n\
+             [tools.mytool-other]\n\
+             version = \"{pkg}\"\n\
+             url = \"http://127.0.0.1:1/unreachable.tar.gz\"\n\
+             sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n\
+             bin = \"bin/mytool\"\n\
+             command = \"mytool\"\n\
+             env = \"OTHER_HOST_TOOL\"\n\
+             hosts = [\"{other_host}\"]\n",
+            pkg = directory.package_name,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("build.rs"),
+        "fn main() {\n\
+             assert!(std::env::var_os(\"OTHER_HOST_TOOL\").is_none());\n\
+             assert!(std::env::var_os(\"MYTOOL_BIN\").is_some());\n\
+             let out = std::process::Command::new(\"mytool\").output().unwrap();\n\
+             assert!(out.status.success());\n\
+             assert_eq!(String::from_utf8(out.stdout).unwrap(), \"hello-from-host-tool\\n\");\n\
+         }\n",
+    )
+    .unwrap();
+    fs::write(workspace.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    // `corgi fetch` must download the matching-host tool and skip the other host's tool.
+    let fetch = corgi_store_command(&workspace, "fetch", [], &store)
+        .env("CORGI_CURL", &fake_curl)
+        .output()
+        .expect("failed to invoke corgi fetch");
+    assert_success(&fetch, "corgi fetch respects host-scoped tools");
+
+    // Two disjoint-host tools sharing `command = "mytool"` must not collide in shims;
+    // the matching host's tool must be exposed via env and PATH.
+    let build = corgi_store_command(&workspace, "build", ["--workspace"], &store)
+        .env("CORGI_CURL", &fake_curl)
+        .output()
+        .expect("failed to invoke corgi build");
+    assert_success(
+        &build,
+        "corgi build activates matching-host tool and skips others",
+    );
+}
+
 fn run_test_compile<const ARGUMENT_COUNT: usize>(
     fixture_name: &str,
     arguments: [&str; ARGUMENT_COUNT],

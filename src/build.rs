@@ -2365,7 +2365,15 @@ struct TestResult {
     test_count: u64,
 }
 
+const SUPPORTED_TOOL_HOSTS: &[&str] = &[
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+];
+
 #[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct ToolSpec {
     #[serde(skip)]
     name: String,
@@ -2384,9 +2392,16 @@ struct ToolSpec {
     /// build script (right for graph-wide tools like a wasm C compiler).
     #[serde(default)]
     packages: Vec<String>,
-    /// Compilation targets whose build scripts see this tool; empty = all.
+    /// Compilation target triples whose build scripts see this tool (host
+    /// triple for host-dependency build scripts, else `--target`); empty = all.
+    /// Use `targets` for prebuilt target artifacts and `hosts` for host executables.
     #[serde(default)]
     targets: Vec<String>,
+    /// Host machine triples on which Corgi activates this tool; empty = all.
+    /// Use `hosts` for host-executed binaries (such as `cmake`) so cross-compiles
+    /// keep using the build machine's executable.
+    #[serde(default)]
+    hosts: Vec<String>,
     /// How the archive is fetched. Empty = plain unauthenticated download.
     /// "github": a GitHub release asset of a private repo, downloaded via
     /// the gh CLI's stored credentials. Auth affects transport only — the
@@ -2398,6 +2413,10 @@ struct ToolSpec {
 impl ToolSpec {
     fn serves_platform(&self, platform: &str) -> bool {
         self.targets.is_empty() || self.targets.iter().any(|target| target == platform)
+    }
+
+    fn serves_host(&self, host: &str) -> bool {
+        self.hosts.is_empty() || self.hosts.iter().any(|candidate| candidate == host)
     }
 }
 
@@ -2710,6 +2729,15 @@ fn read_corgi_toml(dir: &Path) -> Result<Option<CorgiToml>> {
                 || command.contains(['/', '\\'])
             {
                 bail!("tool `{name}` command must be a filename and requires `bin`");
+            }
+        }
+        for host in &t.hosts {
+            if !SUPPORTED_TOOL_HOSTS.contains(&host.as_str()) {
+                bail!(
+                    "tool `{name}` in {} lists unsupported host `{host}` (supported: {})",
+                    p.display(),
+                    SUPPORTED_TOOL_HOSTS.join(", ")
+                );
             }
         }
     }
@@ -3223,6 +3251,7 @@ fn pinned_macos_tool(
             env: String::new(),
             packages: Vec::new(),
             targets: Vec::new(),
+            hosts: Vec::new(),
             auth: String::new(),
         },
     )?;
@@ -3385,6 +3414,7 @@ fn ensure_zig_executable(store: &Store, host: &str) -> Result<PathBuf> {
         env: String::new(),
         packages: Vec::new(),
         targets: Vec::new(),
+        hosts: Vec::new(),
         auth: String::new(),
     };
     ensure_tool(store, &spec)?;
@@ -5297,9 +5327,9 @@ pub fn fetch(store: Store, dir: &Path) -> Result<()> {
         ensure_zig_executable(&store, &host)?;
     }
     // A build only provisions the tools its graph activates. Without a plan,
-    // fetch takes every tool that could be active on this host.
+    // fetch takes every tool that could be active in a native build.
     for tool in corgi_toml.tools.values() {
-        if tool.serves_platform(&host) {
+        if tool.serves_host(&host) && tool.serves_platform(&host) {
             ensure_tool(&store, tool)?;
         }
     }
@@ -6370,6 +6400,9 @@ fn build_inner(
     let mut tools_rt: Vec<ToolRt> = Vec::new();
     let mut env_probes: Vec<(String, String, Vec<String>, Vec<String>)> = Vec::new();
     for t in corgi_toml.tools.values() {
+        if !t.serves_host(&host) {
+            continue;
+        }
         let active = units.iter().any(|unit| {
             let package_name = &meta.packages[unit.pkg].name;
             let platform = if unit.host {
@@ -10785,7 +10818,9 @@ mod capture_tests;
 
 #[cfg(test)]
 mod tool_scope_tests {
-    use super::ToolRt;
+    use super::{read_corgi_toml, ToolRt, ToolSpec};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn target_scoped_tool_is_visible_only_to_matching_package_and_target() {
@@ -10804,6 +10839,59 @@ mod tool_scope_tests {
         assert!(tool.is_visible_to("terminal", "x86_64-unknown-linux-gnu"));
         assert!(!tool.is_visible_to("terminal", "aarch64-apple-darwin"));
         assert!(!tool.is_visible_to("other", "x86_64-unknown-linux-gnu"));
+    }
+
+    #[test]
+    fn host_scoped_tool_matches_only_declared_hosts() {
+        let tool = ToolSpec {
+            hosts: vec!["aarch64-unknown-linux-gnu".into()],
+            ..Default::default()
+        };
+        assert!(tool.serves_host("aarch64-unknown-linux-gnu"));
+        assert!(!tool.serves_host("aarch64-apple-darwin"));
+
+        let any_host = ToolSpec::default();
+        assert!(any_host.serves_host("aarch64-unknown-linux-gnu"));
+        assert!(any_host.serves_host("aarch64-apple-darwin"));
+    }
+
+    #[test]
+    fn tool_hosts_rejects_unknown_triples_and_misspelled_fields() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "corgi-tool-hosts-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let base = "[tools.cmake]\nversion = \"1\"\nurl = \"https://example.com/cmake.tar.gz\"\n\
+                    sha256 = \"pin\"\nbin = \"bin/cmake\"\nenv = \"CMAKE\"\n";
+        fs::write(
+            root.join("corgi.toml"),
+            format!("{base}hosts = [\"arm64-apple-darwin\"]\n"),
+        )
+        .unwrap();
+        assert!(read_corgi_toml(&root).is_err());
+
+        fs::write(
+            root.join("corgi.toml"),
+            format!("{base}host = [\"aarch64-apple-darwin\"]\n"),
+        )
+        .unwrap();
+        assert!(read_corgi_toml(&root).is_err());
+
+        fs::write(
+            root.join("corgi.toml"),
+            format!("{base}hosts = [\"aarch64-apple-darwin\"]\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            read_corgi_toml(&root).unwrap().unwrap().tools["cmake"].hosts,
+            vec!["aarch64-apple-darwin"]
+        );
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }
 
