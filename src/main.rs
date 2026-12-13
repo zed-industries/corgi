@@ -102,7 +102,7 @@ fn real_main() -> Result<()> {
         dir
     };
     let dir = match dir {
-        Some(d) => d,
+        Some(d) => std::fs::canonicalize(&d).unwrap_or(d),
         None => std::env::current_dir()?,
     };
     let Some(command) = command else {
@@ -345,7 +345,7 @@ fn real_main() -> Result<()> {
                 cli::Command::Clean(args) => build::clean(&store, args.cache, args.older_than),
                 cli::Command::Cache {
                     command: cli::CacheCommand::Upload(args),
-                } => build::upload_pending(store, configured_cache, &args.file),
+                } => build::upload_pending(store, configured_cache, &args.files),
                 cli::Command::Audit(_) | cli::Command::Pin | cli::Command::Cache { .. } => {
                     unreachable!()
                 }

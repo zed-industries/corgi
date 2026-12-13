@@ -177,9 +177,9 @@ pub enum CacheCommand {
 
 #[derive(Debug, Args)]
 pub struct CacheUploadArgs {
-    /// Pending-uploads file written by `--pending-uploads`
-    #[arg(value_name = "FILE")]
-    pub file: PathBuf,
+    /// One or more pending-uploads files written by `--pending-uploads`
+    #[arg(required = true, num_args = 1.., value_name = "FILE")]
+    pub files: Vec<PathBuf>,
 }
 
 /// Output format for build results.
@@ -248,11 +248,11 @@ pub struct BuildArgs {
     #[arg(long, value_enum, default_value = "human")]
     pub message_format: MessageFormat,
 
-    /// Upload executed build and test results to the remote cache (build/test only)
+    /// Upload executed build and test results to the remote cache; blocks and fails on upload errors unless `--pending-uploads` is also given (build/test only)
     #[arg(long)]
     pub upload: bool,
 
-    /// Write remaining un-uploaded cache entries to FILE instead of blocking or failing on upload (build/test only)
+    /// Record un-uploaded cache entries to FILE without blocking or failing on upload; without `--upload`, records all executed entries without uploading (build/test only)
     #[arg(long, value_name = "FILE")]
     pub pending_uploads: Option<PathBuf>,
 }
@@ -1055,13 +1055,17 @@ mod tests {
             Some(std::path::Path::new("pending.json"))
         );
 
-        let cli = Cli::try_parse_from(["corgi", "cache", "upload", "pending.json"]).unwrap();
+        let cli =
+            Cli::try_parse_from(["corgi", "cache", "upload", "build.json", "test.json"]).unwrap();
         let Some(Command::Cache {
             command: CacheCommand::Upload(args),
         }) = cli.command
         else {
             panic!("cache upload command not parsed");
         };
-        assert_eq!(args.file, PathBuf::from("pending.json"));
+        assert_eq!(
+            args.files,
+            vec![PathBuf::from("build.json"), PathBuf::from("test.json")]
+        );
     }
 }

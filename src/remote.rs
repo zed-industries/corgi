@@ -1,20 +1,20 @@
 //! Optional R2 transport. Object expiry (30 days) is a bucket lifecycle policy:
 //! this module neither touches objects nor performs remote garbage collection.
-use crate::store::{hex, sha256_file, Store};
+use crate::store::{hex, Store};
 use anyhow::{bail, ensure, Context, Result};
 use curl::easy::{Easy, List, ReadError, SslOpt};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::Duration,
@@ -53,10 +53,16 @@ impl RequestTimeouts {
         max_time: None,
     };
 
-    const UPLOAD: Self = Self {
+    const UPLOAD_RECORD: Self = Self {
         low_speed_limit: 16 * 1024,
         low_speed_time: Duration::from_secs(15),
-        max_time: Some(Duration::from_secs(60)),
+        max_time: Some(Duration::from_secs(30)),
+    };
+
+    const UPLOAD_BLOB: Self = Self {
+        low_speed_limit: 16 * 1024,
+        low_speed_time: Duration::from_secs(15),
+        max_time: None,
     };
 }
 
@@ -94,13 +100,83 @@ pub fn configured_cache(dir: &Path) -> Result<Option<Config>> {
     Ok(parsed.cache)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlobState {
+    InFlight,
+    Known,
+}
+
+/// Deduplicates per-blob HEAD/compress/PUT work across concurrent publisher
+/// workers in the same process without holding the lock across I/O.
+#[derive(Default)]
+struct BlobUploadRegistry {
+    states: Mutex<HashMap<String, BlobState>>,
+    cv: Condvar,
+}
+
+struct InFlightBlobGuard<'a> {
+    registry: &'a BlobUploadRegistry,
+    hash: String,
+    committed: bool,
+}
+
+impl BlobUploadRegistry {
+    fn acquire<'a>(
+        &'a self,
+        hash: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Option<InFlightBlobGuard<'a>>> {
+        let mut states = self.states.lock().unwrap();
+        loop {
+            check_cancelled(cancel)?;
+            match states.get(hash).copied() {
+                Some(BlobState::Known) => return Ok(None),
+                Some(BlobState::InFlight) => {
+                    states = self
+                        .cv
+                        .wait_timeout(states, Duration::from_millis(20))
+                        .unwrap()
+                        .0;
+                }
+                None => {
+                    states.insert(hash.to_owned(), BlobState::InFlight);
+                    return Ok(Some(InFlightBlobGuard {
+                        registry: self,
+                        hash: hash.to_owned(),
+                        committed: false,
+                    }));
+                }
+            }
+        }
+    }
+}
+
+impl InFlightBlobGuard<'_> {
+    fn mark_known(mut self) {
+        let mut states = self.registry.states.lock().unwrap();
+        states.insert(self.hash.clone(), BlobState::Known);
+        self.committed = true;
+        self.registry.cv.notify_all();
+    }
+}
+
+impl Drop for InFlightBlobGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut states = self.registry.states.lock().unwrap();
+            if states.get(&self.hash).copied() == Some(BlobState::InFlight) {
+                states.remove(&self.hash);
+            }
+            self.registry.cv.notify_all();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Cache {
     config: Config,
     read_access: ReadAccess,
-    /// Blob hashes already verified or uploaded during this process, avoiding
-    /// redundant HEAD requests across actions sharing a blob or retrying.
-    known_remote_blobs: Arc<Mutex<HashSet<String>>>,
+    known_remote_blobs: Arc<BlobUploadRegistry>,
 }
 
 /// Separate handles prevent public reads from inheriting authenticated state.
@@ -194,7 +270,7 @@ impl Cache {
         Ok(Self {
             config,
             read_access,
-            known_remote_blobs: Arc::new(Mutex::new(HashSet::new())),
+            known_remote_blobs: Arc::new(BlobUploadRegistry::default()),
         })
     }
 
@@ -246,9 +322,14 @@ impl Cache {
         validate_hash(hash)?;
         check_cancelled(cancel)?;
         let destination = store.cache_path(hash);
-        if sha256_file(&destination).ok().as_deref() == Some(hash) {
+        if sha256_file_cancellable(&destination, cancel)
+            .ok()
+            .as_deref()
+            == Some(hash)
+        {
             return Ok(());
         }
+        check_cancelled(cancel)?;
         let tmp_dir = store.root.join("tmp");
         let compressed = Temporary::new(&tmp_dir)?;
         let status = self.request(
@@ -363,7 +444,7 @@ impl Cache {
                 MAX_RECORD,
                 cancel,
                 &[("If-None-Match", "*")],
-                RequestTimeouts::UPLOAD,
+                RequestTimeouts::UPLOAD_RECORD,
             )?;
             if status == 412 {
                 continue;
@@ -386,12 +467,11 @@ impl Cache {
         cancel: &AtomicBool,
     ) -> Result<()> {
         let credentials = &config.credentials;
-        let mut missing = Vec::new();
         for hash in hashes {
             check_cancelled(cancel)?;
-            if self.known_remote_blobs.lock().unwrap().contains(hash) {
+            let Some(guard) = self.known_remote_blobs.acquire(hash, cancel)? else {
                 continue;
-            }
+            };
             let url = config.object_url(&format!("blobs/{hash}"));
             let status = self.request(
                 "HEAD",
@@ -406,7 +486,7 @@ impl Cache {
             )?;
             match status {
                 200 => {
-                    self.known_remote_blobs.lock().unwrap().insert(hash.clone());
+                    guard.mark_known();
                 }
                 404 => {
                     let blob = blobs
@@ -417,19 +497,11 @@ impl Cache {
                         fs::metadata(blob.path)?.len() <= MAX_BLOB,
                         "remote blob exceeds size limit"
                     );
-                    ensure!(
-                        sha256_file(blob.path)? == blob.hash,
-                        "local blob hash mismatch"
-                    );
-                    missing.push((hash.clone(), url, blob.path));
+                    self.put(&url, blob.path, blob.hash, output, credentials, cancel)?;
+                    guard.mark_known();
                 }
                 _ => bail!("R2 blob inspection returned HTTP {status}"),
             }
-        }
-        for (hash, url, path) in missing {
-            check_cancelled(cancel)?;
-            self.put(&url, path, output, credentials, cancel)?;
-            self.known_remote_blobs.lock().unwrap().insert(hash);
         }
         Ok(())
     }
@@ -438,13 +510,15 @@ impl Cache {
         &self,
         url: &str,
         input: &Path,
+        expected_hash: &str,
         output: &Path,
         credentials: &Credentials,
         cancel: &AtomicBool,
     ) -> Result<()> {
         let compressed = Temporary::new(&std::env::temp_dir())?;
-        compress_blob_zstd(input, &compressed.0, cancel)
+        let digest = compress_blob_zstd_and_hash(input, &compressed.0, MAX_BLOB, cancel)
             .context("compressing remote blob with zstd")?;
+        ensure!(digest == expected_hash, "local blob hash mismatch");
         let status = self.request(
             "PUT",
             url,
@@ -454,7 +528,7 @@ impl Cache {
             MAX_RECORD,
             cancel,
             &[("Content-Type", "application/zstd")],
-            RequestTimeouts::UPLOAD,
+            RequestTimeouts::UPLOAD_BLOB,
         )?;
         ensure!(
             (200..300).contains(&status),
@@ -749,22 +823,47 @@ impl Cache {
     }
 }
 
-fn compress_blob_zstd(input: &Path, output: &Path, cancel: &AtomicBool) -> Result<()> {
+fn sha256_file_cancellable(path: &Path, cancel: &AtomicBool) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; STREAM_BUFFER_BYTES];
+    loop {
+        check_cancelled(cancel)?;
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(hex(&hasher.finalize()))
+}
+
+fn compress_blob_zstd_and_hash(
+    input: &Path,
+    output: &Path,
+    limit: u64,
+    cancel: &AtomicBool,
+) -> Result<String> {
     let mut reader = BufReader::new(fs::File::open(input)?);
     let writer = BufWriter::new(fs::File::create(output)?);
     let mut encoder = zstd::stream::write::Encoder::new(writer, BLOB_ZSTD_LEVEL)?;
+    let mut hasher = Sha256::new();
     let mut buffer = [0u8; STREAM_BUFFER_BYTES];
+    let mut total = 0u64;
     loop {
         check_cancelled(cancel)?;
         let count = reader.read(&mut buffer)?;
         if count == 0 {
             break;
         }
+        total = total.saturating_add(count as u64);
+        ensure!(total <= limit, "remote blob exceeds size limit");
+        hasher.update(&buffer[..count]);
         encoder.write_all(&buffer[..count])?;
     }
     let mut writer = encoder.finish()?;
     writer.flush()?;
-    Ok(())
+    Ok(hex(&hasher.finalize()))
 }
 
 fn decompress_blob_and_hash(

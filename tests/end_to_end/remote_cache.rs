@@ -248,13 +248,17 @@ fn cache_publication_bounds_parallel_uploads() {
 fn best_effort_upload_defers_remaining_uploads_to_cache_upload() {
     let fixture = Fixture::new("remote-defer");
     let pending_path = fixture.directory.path.join("pending-uploads.json");
+    fixture.write(
+        "tests/flaky.rs",
+        "#[test]\nfn flaky() { assert!(std::env::var_os(\"CORGI_TEST_FAIL\").is_none()); }\n",
+    );
     fixture.run(&["build"]);
     fixture.clear_results();
 
     // Simulate stalled R2 writes during `corgi build --upload --pending-uploads`:
-    // the build must still finish promptly and defer remaining entries.
+    // the build must still finish promptly without retrying and defer remaining entries.
+    fixture.remote.objects.lock().unwrap().requests.clear();
     fixture.remote.objects.lock().unwrap().hang_puts = true;
-    let start = Instant::now();
     let output = fixture.run(&[
         "build",
         "--upload",
@@ -263,8 +267,19 @@ fn best_effort_upload_defers_remaining_uploads_to_cache_upload() {
     ]);
     fixture.remote.objects.lock().unwrap().hang_puts = false;
     assert!(
-        start.elapsed() < Duration::from_secs(30),
-        "best-effort upload must not hang on stalled uploads"
+        fixture
+            .remote
+            .objects
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|(method, _)| method == "PUT"),
+        "expected at least one stalled PUT to be interrupted"
+    );
+    assert!(
+        !output.contains("retrying cache publication"),
+        "prompt cancellation must not wait for a timeout retry: {output}"
     );
     assert!(output.contains("pending in"), "{output}");
     let pending: Value = serde_json::from_slice(&fs::read(&pending_path).unwrap()).unwrap();
@@ -286,9 +301,10 @@ fn best_effort_upload_defers_remaining_uploads_to_cache_upload() {
     assert!(download_output.contains("Downloaded"), "{download_output}");
     fixture.assert_binary_output("42\n");
 
-    // Also verify `corgi build --pending-uploads` works without write credentials,
-    // and uploading an empty file exits cleanly without R2 requests.
-    let no_creds_pending = fixture.directory.path.join("no-creds.json");
+    // Verify `corgi build --pending-uploads` + `corgi test --pending-uploads`
+    // work without write credentials and combine cleanly via multi-file `corgi cache upload`.
+    let build_pending = fixture.directory.path.join("build-pending.json");
+    let test_pending = fixture.directory.path.join("test-pending.json");
     fixture.clear_results();
     fixture.remote.objects.lock().unwrap().bytes.clear();
     fixture.remote.objects.lock().unwrap().requests.clear();
@@ -296,23 +312,75 @@ fn best_effort_upload_defers_remaining_uploads_to_cache_upload() {
         .command(&[
             "build",
             "--pending-uploads",
-            no_creds_pending.to_str().unwrap(),
+            build_pending.to_str().unwrap(),
         ])
-        .env_remove("CORGI_R2_WRITE_URL")
-        .env_remove("CORGI_R2_ACCESS_KEY_ID")
-        .env_remove("CORGI_R2_SECRET_ACCESS_KEY")
         .output()
         .unwrap();
     assert_success(&build_only, "build --pending-uploads without write creds");
-    let entries: Value = serde_json::from_slice(&fs::read(&no_creds_pending).unwrap()).unwrap();
-    assert!(!entries["entries"].as_array().unwrap().is_empty());
-    fixture.run(&["cache", "upload", no_creds_pending.to_str().unwrap()]);
+    assert!(
+        String::from_utf8_lossy(&build_only.stderr).contains("Deferred"),
+        "{}",
+        String::from_utf8_lossy(&build_only.stderr)
+    );
+    let test_only = fixture
+        .command(&[
+            "test",
+            "--test",
+            "flaky",
+            "--pending-uploads",
+            test_pending.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_success(&test_only, "test --pending-uploads without write creds");
+    fixture.run(&[
+        "cache",
+        "upload",
+        build_pending.to_str().unwrap(),
+        test_pending.to_str().unwrap(),
+    ]);
     fixture
         .remote
         .record(|record| record["spec"]["target"]["name"] == "app");
+    fixture
+        .remote
+        .record(|record| record["spec"]["action"] == "test_run");
+
+    // Regression: if a subsequent `corgi test --force` fails and invalidates the
+    // cached TestRun, replaying the earlier pending-uploads file must NOT upload
+    // that invalidated success.
+    fixture.remote.objects.lock().unwrap().bytes.clear();
+    let failed_forced = fixture
+        .command(&["test", "--test", "flaky", "--force"])
+        .env("CORGI_TEST_FAIL", "1")
+        .output()
+        .unwrap();
+    assert_failure(
+        &failed_forced,
+        "forced failing test invalidates cached success",
+    );
+    let replay_output = fixture.run(&["cache", "upload", test_pending.to_str().unwrap()]);
+    assert!(
+        replay_output.contains("skipping invalidated cache entry"),
+        "{replay_output}"
+    );
+    assert!(
+        !fixture
+            .remote
+            .objects
+            .lock()
+            .unwrap()
+            .bytes
+            .iter()
+            .filter(|(path, _)| path.contains("/actions/"))
+            .any(|(_, bytes)| {
+                serde_json::from_slice::<Value>(bytes).unwrap()["spec"]["action"] == "test_run"
+            }),
+        "invalidated TestRun must not be uploaded from a stale pending-uploads manifest"
+    );
 
     // Running `corgi build --pending-uploads` when everything is cached produces
-    // an empty file that `corgi cache upload` handles cleanly.
+    // an empty file that `corgi cache upload` handles cleanly even WITHOUT write creds.
     let empty_pending = fixture.directory.path.join("empty.json");
     fixture.run(&[
         "build",
@@ -320,12 +388,74 @@ fn best_effort_upload_defers_remaining_uploads_to_cache_upload() {
         empty_pending.to_str().unwrap(),
     ]);
     fixture.remote.objects.lock().unwrap().requests.clear();
-    let empty_upload = fixture.run(&["cache", "upload", empty_pending.to_str().unwrap()]);
+    let empty_upload = fixture
+        .command(&["cache", "upload", empty_pending.to_str().unwrap()])
+        .env_remove("CORGI_R2_WRITE_URL")
+        .env_remove("CORGI_R2_ACCESS_KEY_ID")
+        .env_remove("CORGI_R2_SECRET_ACCESS_KEY")
+        .output()
+        .unwrap();
+    assert_success(&empty_upload, "empty cache upload without write creds");
     assert!(
-        empty_upload.contains("Uploaded 0 cache results"),
-        "{empty_upload}"
+        String::from_utf8_lossy(&empty_upload.stderr).contains("Uploaded 0 cache results"),
+        "{}",
+        String::from_utf8_lossy(&empty_upload.stderr)
     );
     assert!(fixture.remote.objects.lock().unwrap().requests.is_empty());
+
+    // Preflight validation rejects malformed manifests without panicking or making requests.
+    let bad_ns = fixture.directory.path.join("bad-ns.json");
+    fs::write(
+        &bad_ns,
+        serde_json::json!({
+            "namespace": "corgi/v2",
+            "store_root": fixture.store,
+            "entries": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_failure(
+        &fixture
+            .command(&["cache", "upload", bad_ns.to_str().unwrap()])
+            .output()
+            .unwrap(),
+        "wrong namespace must fail",
+    );
+
+    let bad_store = fixture.directory.path.join("bad-store.json");
+    fs::write(
+        &bad_store,
+        serde_json::json!({
+            "namespace": "corgi/v3",
+            "store_root": "/nonexistent/store",
+            "entries": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_failure(
+        &fixture
+            .command(&["cache", "upload", bad_store.to_str().unwrap()])
+            .output()
+            .unwrap(),
+        "wrong store_root must fail",
+    );
+
+    let mut malformed: Value = serde_json::from_slice(&fs::read(&build_pending).unwrap()).unwrap();
+    malformed["entries"][0]["record"]["blobs"] = serde_json::json!(["x"]);
+    let bad_entry = fixture.directory.path.join("bad-entry.json");
+    fs::write(&bad_entry, serde_json::to_vec(&malformed).unwrap()).unwrap();
+    let bad_entry_out = fixture
+        .command(&["cache", "upload", bad_entry.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_failure(&bad_entry_out, "malformed hash must fail without panicking");
+    assert!(
+        !String::from_utf8_lossy(&bad_entry_out.stderr).contains("panicked"),
+        "{}",
+        String::from_utf8_lossy(&bad_entry_out.stderr)
+    );
 }
 
 #[test]
@@ -333,7 +463,7 @@ fn max_executable_bytes_skips_oversized_executables_but_publishes_libs_and_test_
     let fixture = Fixture::new("remote-exe-cap");
     fixture.write(
         "tests/smoke.rs",
-        "#[test]\nfn passes() { assert_eq!(dependency::value(), 42); }\n",
+        "#[test]\nfn passes() { assert_eq!(dependency::value(), 42); std::fs::write(\"smoke-ran\", \"1\").unwrap(); }\n",
     );
     fixture.write(
         "corgi.toml",
@@ -342,7 +472,11 @@ fn max_executable_bytes_skips_oversized_executables_but_publishes_libs_and_test_
             fixture.remote.url
         ),
     );
-    fixture.run(&["test", "--upload"]);
+    let upload_output = fixture.run(&["test", "--upload"]);
+    assert!(
+        upload_output.contains("oversized executables skipped"),
+        "{upload_output}"
+    );
     let published_targets: Vec<(String, String)> = fixture
         .remote
         .objects
@@ -380,22 +514,52 @@ fn max_executable_bytes_skips_oversized_executables_but_publishes_libs_and_test_
         "test-run results must still publish: {published_targets:?}"
     );
     assert!(
-        !published_targets
-            .iter()
-            .any(|(kind, name)| kind == "compile" && (name == "app" || name == "smoke")),
+        !published_targets.iter().any(|(kind, name)| {
+            matches!(kind.as_str(), "compile" | "compile-test")
+                && (name == "app" || name == "smoke")
+        }),
         "executables exceeding max-executable-bytes must be skipped: {published_targets:?}"
     );
 
-    // Clearing local results and re-running `corgi test` still downloads the cached
-    // TestRun from R2 and skips compiling/running the skipped test executable.
+    // Clearing local results and re-running `corgi test` deterministically downloads
+    // the cached TestRun from R2 and skips compiling/running the skipped test binary.
+    let (_, test_run_record) = fixture
+        .remote
+        .record(|record| record["spec"]["action"] == "test_run");
+    fs::remove_file(fixture.workspace.join("smoke-ran")).unwrap();
     fixture.clear_results();
+    let key = test_run_record["action_key"].as_str().unwrap();
+    let result_path = fixture
+        .store
+        .join("cache")
+        .join(&key[..2])
+        .join(format!("{key}.json"));
+    fs::remove_file(fixture.release_path()).unwrap();
+    symlink(&result_path, fixture.release_path()).unwrap();
     let output = fixture.run(&["test", "--test", "smoke"]);
     assert!(output.contains("Downloaded"), "{output}");
+    assert!(!fixture.workspace.join("smoke-ran").exists());
     let report = fixture.report();
     assert_eq!(
         report_unit(&report, &fixture.directory.package_name, "test_run")["cache"]["probe"],
         "remote"
     );
+
+    // Raising max-executable-bytes above the binary size allows the executable to upload.
+    fixture.release_compiler();
+    fixture.write(
+        "corgi.toml",
+        &format!(
+            "[cache]\nread-url = \"{}/read\"\nmax-executable-bytes = 16777216\n",
+            fixture.remote.url
+        ),
+    );
+    fixture.clear_results();
+    fixture.remote.objects.lock().unwrap().bytes.clear();
+    fixture.run(&["build", "--upload"]);
+    fixture
+        .remote
+        .record(|record| record["spec"]["target"]["name"] == "app");
 }
 
 #[test]
