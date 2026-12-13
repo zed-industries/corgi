@@ -110,22 +110,14 @@ fn real_main() -> Result<()> {
         return Ok(());
     };
     let configured_cache = remote::configured_cache(&dir)?;
-    let (command, upload_from_alias) = match command {
-        cli::Command::Cache {
-            command: cli::CacheCommand::Setup,
-        } => {
-            return remote::setup_cache(configured_cache.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("`corgi cache setup` requires [cache] in corgi.toml")
-            })?);
-        }
-        cli::Command::Cache {
-            command: cli::CacheCommand::Build(args),
-        } => (cli::Command::Build(args), true),
-        cli::Command::Cache {
-            command: cli::CacheCommand::Test(args),
-        } => (cli::Command::Test(args), true),
-        command => (command, false),
-    };
+    if let cli::Command::Cache {
+        command: cli::CacheCommand::Setup,
+    } = command
+    {
+        return remote::setup_cache(configured_cache.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("`corgi cache setup` requires [cache] in corgi.toml")
+        })?);
+    }
     // Default: the store lives at the machine-wide path, so embedded
     // OUT_DIR paths match on every machine. CORGI_STORE relocates it; a
     // relocated store embeds its own path instead.
@@ -196,9 +188,8 @@ fn real_main() -> Result<()> {
                         || matches!(mode, build::Mode::Build),
                     "--message-format=json is supported by `corgi build` only"
                 );
-                let upload_cache = upload_from_alias || args.upload;
                 anyhow::ensure!(
-                    !upload_cache || matches!(mode, build::Mode::Build | build::Mode::Test),
+                    !args.upload || matches!(mode, build::Mode::Build | build::Mode::Test),
                     "--upload is supported by `corgi build` and `corgi test` only"
                 );
                 anyhow::ensure!(
@@ -211,7 +202,7 @@ fn real_main() -> Result<()> {
                     &dir,
                     build::BuildOpts {
                         verbose,
-                        upload_cache,
+                        upload_cache: args.upload,
                         pending_uploads: args.pending_uploads,
                         release: args.release,
                         profile: args.profile,

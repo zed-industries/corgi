@@ -58,7 +58,7 @@ jobs:
       - name: Ensure llvm-tools release asset
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_REPO: ${{ github.repository }}
+          RELEASE_REPO: ConradIrwin/corgi
           PLATFORM: ${{ matrix.llvm_platform }}
         run: ./ci/build-libclang.sh
 
@@ -133,7 +133,7 @@ jobs:
       - name: Ensure Metal release asset
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_REPO: ${{ github.repository }}
+          RELEASE_REPO: ConradIrwin/corgi
           DRY_RUN: "0"
         run: python3 ci/build-metal.py
 
@@ -151,7 +151,7 @@ jobs:
       - name: Ensure llvm-tools release asset
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_REPO: ${{ github.repository }}
+          RELEASE_REPO: ConradIrwin/corgi
         run: ./ci/build-libclang.sh
 
       - name: Build Corgi
@@ -170,9 +170,11 @@ jobs:
           CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          : "${CORGI_R2_ACCESS_KEY_ID:?Configure the bucket-scoped R2 access key}"
-          : "${CORGI_R2_SECRET_ACCESS_KEY:?Configure the bucket-scoped R2 secret key}"
-          ./target/debug/corgi cache test
+          if [ -n "${CORGI_R2_ACCESS_KEY_ID:-}" ] && [ -n "${CORGI_R2_SECRET_ACCESS_KEY:-}" ]; then
+            ./target/debug/corgi test --upload
+          else
+            ./target/debug/corgi test
+          fi
 
       - name: Build release asset
         env:
@@ -221,7 +223,8 @@ jobs:
             # build. Delete the draft, but keep the immutable release tag.
             gh release delete "$tag" --yes
           fi
-          assets=()
+          sh -n install.sh
+          assets=("install.sh")
           for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
             assets+=("dist/corgi-${target}.tar.gz" "dist/corgi-${target}.tar.gz.sha256")
           done
@@ -232,15 +235,6 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "Corgi ${VERSION}" \
             --notes "Automated Corgi release ${VERSION}."
-
-      - name: Authenticate with crates.io
-        id: auth
-        uses: rust-lang/crates-io-auth-action@v1
-
-      - name: Publish ${{ steps.version.outputs.version }}
-        run: cargo publish --locked
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
       - name: Publish GitHub release
         env:

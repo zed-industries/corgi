@@ -2899,10 +2899,10 @@ while [ "$#" -gt 0 ]; do
             output="$2"
             shift
             ;;
-        https://github.com/ConradIrwin/corgi/releases/download/v99.0.0/corgi-aarch64-apple-darwin.tar.gz)
+        https://github.com/zed-industries/corgi/releases/download/v99.0.0/corgi-aarch64-apple-darwin.tar.gz)
             source="$CORGI_TEST_ARCHIVE"
             ;;
-        https://github.com/ConradIrwin/corgi/releases/download/v99.0.0/corgi-aarch64-apple-darwin.tar.gz.sha256)
+        https://github.com/zed-industries/corgi/releases/download/v99.0.0/corgi-aarch64-apple-darwin.tar.gz.sha256)
             source="$CORGI_TEST_CHECKSUM"
             ;;
     esac

@@ -1,6 +1,6 @@
 Your high-energy–lap-dog inspired rust toolchain.
 
-Corgi ([github](https://github.com/ConradIrwin/corgi)) aims to make compiling medium-to-large rust projects faster by:
+Corgi ([github](https://github.com/zed-industries/corgi)) aims to make compiling medium-to-large rust projects faster by:
 * Using one build cache per machine, instead of per worktree.
 * Doing [workspace-hack](https://docs.rs/cargo-hakari/latest/cargo_hakari/about/index.html) inspired feature unification to reduce incidental rebuilds with `-p`.
 * Running build.rs and proc-macros in a sandbox with no env, or network; and only a whitelist of files to make it much harder to accidentally bust their caches.
@@ -12,12 +12,27 @@ Unlike bazel or buck2, which go much further along this path, a key tenet of cor
 
 Currently corgi works on macOS and NixOS. Support for normal Linux distributions and Windows are in progress, PRs are welcome!
 
+## Installation
+
+Install the latest prebuilt binary (macOS arm64, Linux x86_64/arm64):
+
+```sh
+curl -fsSL https://github.com/zed-industries/corgi/releases/latest/download/install.sh | sh
+```
+
+To pin a specific release (for example in CI), set `CORGI_VERSION`:
+
+```sh
+curl -fsSL https://github.com/zed-industries/corgi/releases/latest/download/install.sh | CORGI_VERSION=0.1.108 sh
+```
+
+Once installed, Corgi automatically downloads and runs the version pinned by `corgi_version = "..."` in your repository's `corgi.toml`.
+
 ## Usage
 
 Use as you would cargo, except corgi…
 
 ```
-cargo install corgi-build
 corgi [ run | build | test | bench | check | clippy | fmt ]
 ```
 
@@ -123,8 +138,15 @@ export CORGI_R2_WRITE_URL=...
 export CORGI_R2_ACCESS_KEY_ID=...
 export CORGI_R2_SECRET_ACCESS_KEY=...
 
-corgi cache build
-corgi cache test
+corgi build --upload
+corgi test --upload
+```
+
+To avoid blocking or failing CI on slow R2 uploads, pass `--pending-uploads <FILE>` during the build and finish remaining uploads in a separate best-effort step:
+
+```
+corgi build --upload --pending-uploads pending-uploads.json
+corgi cache upload pending-uploads.json
 ```
 
 This will run a build, and run all the tests, and upload all the intermediate artifacts and test results to R2.
@@ -138,9 +160,7 @@ Uploading test results allows for future runs of `corgi test` to avoid running t
 
 Corgi is still in early days, but we're actively using it to improve build times and reduce cache size while working on [Delta](https://delta.dev).
 
-If you’d like to use it and need help, please [file an issue](https://github.com/ConradIrwin/corgi/issues) - I’d love to work with you to make it work.
-
-If you are using it, and it’s working, I’d love to know - [file an issue](https://github.com/ConradIrwin/corgi/issues) or send me an [email](mailto:me@cirw.in).
+If you’d like to use it and need help, please [file an issue](https://github.com/zed-industries/corgi/issues).
 
 If you have amazing ideas for making reproducibility better or performance faster I’d love to hear from you. (Maybe we could even make some rustc and cargo changes so this tool becomes obsolete…)
 

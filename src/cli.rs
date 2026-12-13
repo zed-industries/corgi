@@ -163,12 +163,6 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum CacheCommand {
-    /// Build and upload artifacts (deprecated alias for `corgi build --upload`)
-    #[command(hide = true)]
-    Build(WorkspaceBuildArgs),
-    /// Build, run tests, and upload artifacts and successful test results (deprecated alias for `corgi test --upload`)
-    #[command(hide = true)]
-    Test(TestArgs),
     /// Upload pending cache entries recorded by `--pending-uploads`
     Upload(CacheUploadArgs),
     /// Set up the project's private cache and local store

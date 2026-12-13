@@ -31,6 +31,8 @@ jobs:
           CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          : "${CORGI_R2_ACCESS_KEY_ID:?Configure the bucket-scoped R2 access key}"
-          : "${CORGI_R2_SECRET_ACCESS_KEY:?Configure the bucket-scoped R2 secret key}"
-          ./target/debug/corgi cache build
+          if [ -z "${CORGI_R2_ACCESS_KEY_ID:-}" ] || [ -z "${CORGI_R2_SECRET_ACCESS_KEY:-}" ]; then
+            echo "Skipping cache upload: R2 credentials are not configured."
+            exit 0
+          fi
+          ./target/debug/corgi build --upload

@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.90"
 description = "PoC: deterministic, content-addressed, lock-free cargo-compatible build tool"
 license = "MIT"
-repository = "https://github.com/ConradIrwin/corgi"
+repository = "https://github.com/zed-industries/corgi"
 readme = "README.md"
 
 [[bin]]

@@ -126,14 +126,10 @@ pub(super) fn alias_path(ctx: &Ctx, index: usize) -> PathBuf {
 }
 
 fn validate(ctx: &Ctx, index: usize, record: &Record) -> Result<()> {
+    validate_record_structure(record)?;
     anyhow::ensure!(
         record.remote_key == ctx.remote_keys[index],
         "remote key mismatch"
-    );
-    anyhow::ensure!(is_hash(&record.action_key), "invalid action key");
-    anyhow::ensure!(
-        sha256_hex(&serde_json::to_vec(&record.spec)?) == record.action_key,
-        "precise action key mismatch"
     );
     // The remote key already covers configuration and dependency identities.
     // Validate read sets before making them available to precise local lookups.
@@ -155,25 +151,6 @@ fn validate(ctx: &Ctx, index: usize, record: &Record) -> Result<()> {
         );
         let current = ctx.store.hash_file_set_cached(&root, &paths)?;
         anyhow::ensure!(&current == read_set, "read-set content mismatch");
-    }
-    anyhow::ensure!(
-        record.blobs == blobs(&record.result),
-        "blob manifest mismatch"
-    );
-    anyhow::ensure!(
-        record.blobs.iter().all(|hash| is_hash(hash)),
-        "invalid blob hash"
-    );
-    let mut names = HashSet::new();
-    for output in &record.result.outputs {
-        let mut components = Path::new(&output.name).components();
-        anyhow::ensure!(
-            matches!(components.next(), Some(std::path::Component::Normal(_)))
-                && components.next().is_none()
-                && !output.name.contains('\0')
-                && names.insert(&output.name),
-            "invalid output name"
-        );
     }
     anyhow::ensure!(
         ctx.action_plans[index].accepts_result(&record.result),
@@ -461,6 +438,248 @@ pub(super) fn write_publish_manifest(
         return Err(error).with_context(|| format!("writing pending uploads {}", path.display()));
     }
     Ok(())
+}
+
+enum SlotState {
+    Pending,
+    Prepared(Box<PublishEntry>),
+    Done,
+}
+
+struct PublishSlot {
+    unit: usize,
+    state: SlotState,
+}
+
+#[derive(Default)]
+struct PublishQueue {
+    slots: Vec<PublishSlot>,
+    next_index: usize,
+    uploaded_count: usize,
+    skipped_executables: usize,
+    errors: Vec<String>,
+    closed: bool,
+}
+
+struct PublishShutdownGuard<'a> {
+    queue: &'a Mutex<PublishQueue>,
+    cv: &'a Condvar,
+    cancel: &'a AtomicBool,
+}
+
+impl Drop for PublishShutdownGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Ok(mut guard) = self.queue.lock() {
+            guard.closed = true;
+        }
+        self.cv.notify_all();
+    }
+}
+
+/// Run a build/test closure with optional background cache upload workers and
+/// deferred `--pending-uploads` manifest flushing.
+pub(super) fn run_with_publisher(
+    ctx: &Ctx,
+    results: &[OnceLock<UnitResult>],
+    recorder: &Arc<crate::report::Recorder>,
+    upload_cache: bool,
+    pending_uploads: Option<&Path>,
+    run: impl FnOnce(Option<&(dyn Fn(usize) + Sync)>) -> Result<()>,
+) -> Result<()> {
+    let track = upload_cache || pending_uploads.is_some();
+    let queue = Mutex::new(PublishQueue::default());
+    let cv = Condvar::new();
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // Installed before spawning workers so unwinding always wakes waiting
+        // publisher threads before `thread::scope` joins them.
+        let _shutdown_guard = PublishShutdownGuard {
+            queue: &queue,
+            cv: &cv,
+            cancel: &cancel,
+        };
+        let mut workers = Vec::new();
+        if upload_cache {
+            let cache = ctx.remote.as_ref().expect("validated remote cache");
+            for _ in 0..crate::remote::PUT_CONCURRENCY {
+                let queue = &queue;
+                let cv = &cv;
+                let cancel = &cancel;
+                workers.push(scope.spawn(move || loop {
+                    let (slot_idx, unit_index) = {
+                        let mut guard = queue.lock().unwrap();
+                        while guard.next_index == guard.slots.len()
+                            && !guard.closed
+                            && !cancel.load(Ordering::Relaxed)
+                        {
+                            guard = cv.wait(guard).unwrap();
+                        }
+                        if cancel.load(Ordering::Relaxed)
+                            || (guard.closed && guard.next_index == guard.slots.len())
+                        {
+                            break;
+                        }
+                        let slot_idx = guard.next_index;
+                        guard.next_index += 1;
+                        (slot_idx, guard.slots[slot_idx].unit)
+                    };
+                    let entry = match prepare_publication(ctx, results, unit_index) {
+                        Ok(PreparedPublication::Publish(entry)) => entry,
+                        Ok(PreparedPublication::Skipped) => {
+                            queue.lock().unwrap().slots[slot_idx].state = SlotState::Done;
+                            continue;
+                        }
+                        Ok(PreparedPublication::SkippedExecutable) => {
+                            let mut guard = queue.lock().unwrap();
+                            guard.slots[slot_idx].state = SlotState::Done;
+                            guard.skipped_executables += 1;
+                            continue;
+                        }
+                        Err(error) => {
+                            let mut guard = queue.lock().unwrap();
+                            guard.slots[slot_idx].state = SlotState::Done;
+                            guard.errors.push(format!("{error:#}"));
+                            continue;
+                        }
+                    };
+                    match publish_entry(cache, &ctx.store, &entry, cancel) {
+                        Ok(()) => {
+                            let mut guard = queue.lock().unwrap();
+                            guard.slots[slot_idx].state = SlotState::Done;
+                            guard.uploaded_count += 1;
+                        }
+                        Err(error) if crate::remote::is_cancelled(&error) => {
+                            queue.lock().unwrap().slots[slot_idx].state =
+                                SlotState::Prepared(entry);
+                        }
+                        Err(error) => {
+                            let mut guard = queue.lock().unwrap();
+                            guard.slots[slot_idx].state = SlotState::Prepared(entry);
+                            guard.errors.push(format!("{error:#}"));
+                        }
+                    }
+                }));
+            }
+        }
+        // Runs under the scheduler's state mutex: keep it strictly O(1) so
+        // upload preparation never serializes compiler or download completions.
+        let enqueue = |unit: usize| {
+            let mut guard = queue.lock().unwrap();
+            guard.slots.push(PublishSlot {
+                unit,
+                state: SlotState::Pending,
+            });
+            cv.notify_one();
+        };
+        // Publication overlaps build, export, and test. Record its duration
+        // without replacing the run's current outcome stage.
+        let publication_start = upload_cache.then(|| {
+            let start_ns = recorder.elapsed_ns();
+            recorder.update(|report| {
+                report.stages.insert(
+                    "publish".into(),
+                    crate::report::StageTiming {
+                        start_ns,
+                        end_ns: start_ns,
+                    },
+                );
+            });
+            start_ns
+        });
+        let build_result = run(track.then_some(&enqueue));
+        if pending_uploads.is_some() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        {
+            queue.lock().unwrap().closed = true;
+            cv.notify_all();
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let mut guard = queue.lock().unwrap();
+        let count = guard.uploaded_count;
+        let mut skipped_executables = guard.skipped_executables;
+        let mut errors = std::mem::take(&mut guard.errors);
+        if let Some(pending_path) = pending_uploads {
+            let slots = std::mem::take(&mut guard.slots);
+            drop(guard);
+            let mut deferred = Vec::new();
+            for slot in slots {
+                match slot.state {
+                    SlotState::Done => {}
+                    SlotState::Prepared(entry) => deferred.push(*entry),
+                    SlotState::Pending => match prepare_publication(ctx, results, slot.unit) {
+                        Ok(PreparedPublication::Publish(entry)) => deferred.push(*entry),
+                        Ok(PreparedPublication::Skipped) => {}
+                        Ok(PreparedPublication::SkippedExecutable) => skipped_executables += 1,
+                        Err(error) => errors.push(format!("{error:#}")),
+                    },
+                }
+            }
+            let deferred_count = deferred.len();
+            let manifest_result = write_publish_manifest(pending_path, &ctx.store, deferred);
+            if let Some(start) = publication_start {
+                finish_report_stage(recorder, "publish", start);
+            }
+            for error in &errors {
+                eprintln!("corgi warning: {error}");
+            }
+            if let Err(manifest_error) = manifest_result {
+                return Err(match build_result {
+                    Ok(()) => manifest_error,
+                    Err(build_error) => build_error.context(format!("{manifest_error:#}")),
+                });
+            }
+            let skip_note = format_skip_note(skipped_executables);
+            if upload_cache {
+                if deferred_count > 0 {
+                    status!(
+                        "Uploaded",
+                        "{count} cache results ({deferred_count} pending in `{}`){skip_note}",
+                        pending_path.display()
+                    );
+                } else {
+                    status!("Uploaded", "{count} cache results{skip_note}");
+                }
+            } else {
+                status!(
+                    "Deferred",
+                    "{deferred_count} cache results to `{}`{skip_note}",
+                    pending_path.display()
+                );
+            }
+            return build_result;
+        }
+        drop(guard);
+        if let Some(start) = publication_start {
+            finish_report_stage(recorder, "publish", start);
+            status!(
+                "Uploaded",
+                "{count} cache results{}",
+                format_skip_note(skipped_executables)
+            );
+        }
+        if !errors.is_empty() {
+            let error = anyhow::anyhow!(errors.join("\n"));
+            return Err(match build_result {
+                Ok(()) => error,
+                Err(build_error) => build_error.context(format!("{error:#}")),
+            });
+        }
+        build_result
+    })
+}
+
+fn format_skip_note(skipped_executables: usize) -> String {
+    if skipped_executables > 0 {
+        format!(" ({skipped_executables} oversized executables skipped)")
+    } else {
+        String::new()
+    }
 }
 
 /// Upload pending entries from one or more trusted manifests generated by

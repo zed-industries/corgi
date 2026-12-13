@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const RELEASE_ROOT: &str = "https://github.com/ConradIrwin/corgi/releases/download";
+const RELEASE_ROOT: &str = "https://github.com/zed-industries/corgi/releases/download";
 const SWITCH_VERSION_ENV: &str = "CORGI_INTERNAL_SWITCH_VERSION";
 static NEXT_INSTALL: AtomicU64 = AtomicU64::new(0);
 
@@ -351,7 +351,7 @@ mod tests {
         assert_eq!(asset, "corgi-aarch64-apple-darwin.tar.gz");
         assert_eq!(
             archive_url,
-            "https://github.com/ConradIrwin/corgi/releases/download/v1.2.3/corgi-aarch64-apple-darwin.tar.gz"
+            "https://github.com/zed-industries/corgi/releases/download/v1.2.3/corgi-aarch64-apple-darwin.tar.gz"
         );
         assert_eq!(checksum_url, format!("{archive_url}.sha256"));
     }

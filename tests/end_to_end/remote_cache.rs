@@ -18,7 +18,7 @@ fn remote_cache_uses_libcurl_without_a_transport_override() {
     fixture.run(&["build"]);
     fixture.remote.objects.lock().unwrap().requests.clear();
     let cached = fixture
-        .command(&["cache", "build"])
+        .command(&["build", "--upload"])
         .env_remove("CORGI_CURL")
         .output()
         .unwrap();
@@ -26,7 +26,7 @@ fn remote_cache_uses_libcurl_without_a_transport_override() {
     assert!(fixture.remote.objects.lock().unwrap().requests.is_empty());
     fixture.clear_results();
     let output = fixture
-        .command(&["cache", "build"])
+        .command(&["build", "--upload"])
         .env_remove("CORGI_CURL")
         .output()
         .unwrap();
@@ -37,7 +37,7 @@ fn remote_cache_uses_libcurl_without_a_transport_override() {
 
     fixture.remote.objects.lock().unwrap().requests.clear();
     let repeated = fixture
-        .command(&["cache", "build"])
+        .command(&["build", "--upload"])
         .env_remove("CORGI_CURL")
         .output()
         .unwrap();
@@ -171,7 +171,7 @@ fn cache_publishes_dependencies_while_build_or_test_is_running() {
         fixture.clear_results();
         fs::remove_file(fixture.release_path()).unwrap();
         let mut child = fixture
-            .command(&["cache", command])
+            .command(&[command, "--upload"])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -236,7 +236,7 @@ fn cache_publication_bounds_parallel_uploads() {
     fixture.run(&["build"]);
     fixture.clear_results();
     fixture.remote.objects.lock().unwrap().slow_put = true;
-    fixture.run(&["cache", "build"]);
+    fixture.run(&["build", "--upload"]);
     let peak = fixture.remote.objects.lock().unwrap().peak_puts;
     assert!(
         (2..=8).contains(&peak),
@@ -595,13 +595,13 @@ fn remote_build_cache_lifecycle() {
         "src/main.rs",
         "fn main() { println!(\"{}\", middle::value()); }\n",
     );
-    mixed.run(&["cache", "build", "--no-incremental"]);
+    mixed.run(&["build", "--upload", "--no-incremental"]);
     let (path, non_incremental) = mixed
         .remote
         .record(|record| record["spec"]["target"]["name"] == "middle");
     mixed.remote.retain_record(&path, &non_incremental);
     mixed.clear_results();
-    mixed.run(&["cache", "build"]);
+    mixed.run(&["build", "--upload"]);
     assert_unit_cache(&mixed.report(), "middle", "compile", "middle", "miss");
     mixed.assert_binary_output("42\n");
     let (path, incremental) = mixed.remote.record(|record| {
@@ -640,7 +640,7 @@ fn remote_build_cache_lifecycle() {
 
     let fixture = Fixture::new("remote-build");
     fixture.remote.objects.lock().unwrap().transient_failures = 1;
-    let output = fixture.run(&["cache", "build"]);
+    let output = fixture.run(&["build", "--upload"]);
     assert!(output.contains("retrying cache publication"), "{output}");
     let (record_path, record) = fixture
         .remote
@@ -700,7 +700,7 @@ fn remote_build_cache_lifecycle() {
         original.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]),
         "blob must be zstd-compressed"
     );
-    fixture.run(&["cache", "build"]);
+    fixture.run(&["build", "--upload"]);
     {
         let objects = fixture.remote.objects.lock().unwrap();
         assert!(!objects.bytes.contains_key(&blob_path));
@@ -715,7 +715,7 @@ fn remote_build_cache_lifecycle() {
     fixture.remote.objects.lock().unwrap().compiler_gate = None;
     fixture.clear_results();
     fixture.remote.objects.lock().unwrap().requests.clear();
-    fixture.run(&["cache", "build"]);
+    fixture.run(&["build", "--upload"]);
     {
         let mut objects = fixture.remote.objects.lock().unwrap();
         assert!(!objects.bytes.contains_key(&blob_path));
@@ -884,7 +884,7 @@ fn main() {{
                 ),
             );
         }
-        fixture.run(&["cache", "build"]);
+        fixture.run(&["build", "--upload"]);
         let (path, record) = fixture
             .remote
             .record(|record| record["spec"]["target"]["name"] == "app");
@@ -956,7 +956,7 @@ fn uncached() {
 }
 "#,
     );
-    fixture.run(&["cache", "test", "--test", "cached"]);
+    fixture.run(&["test", "--upload", "--test", "cached"]);
     let (record_path, record) = fixture
         .remote
         .record(|record| record["spec"]["action"] == "test_run");
@@ -1023,7 +1023,7 @@ fn uncached() {
     fixture.release_compiler();
     fixture.remote.objects.lock().unwrap().bytes.clear();
     let failed = fixture
-        .command(&["cache", "test", "--test", "cached", "--force"])
+        .command(&["test", "--upload", "--test", "cached", "--force"])
         .env("CORGI_TEST_FAIL", "1")
         .output()
         .unwrap();
