@@ -2979,6 +2979,63 @@ fn clippy_keys_delimited_arguments_without_poisoning_plain_runs() {
 }
 
 #[test]
+fn clippy_honors_clippy_conf_dir_and_invalidates_cache() {
+    let directory = TestDirectory::new("clippy-conf-dir");
+    let workspace = directory.path.join("workspace");
+    let store = shared_store(&directory);
+    let conf_dir = workspace.join(".config/clippy-custom");
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir_all(&conf_dir).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            directory.package_name
+        ),
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("src/lib.rs"),
+        "pub fn hold() -> std::sync::Mutex<u32> { std::sync::Mutex::new(1) }\n",
+    )
+    .unwrap();
+    fs::write(conf_dir.join("clippy.toml"), "").unwrap();
+
+    let allowed = corgi_store_command(
+        &workspace,
+        "clippy",
+        ["--workspace", "--", "-Dclippy::disallowed_types"],
+        &store,
+    )
+    .env("CLIPPY_CONF_DIR", &conf_dir)
+    .output()
+    .expect("failed to invoke corgi clippy");
+    assert_success(&allowed, "corgi clippy with empty CLIPPY_CONF_DIR");
+
+    fs::write(
+        conf_dir.join("clippy.toml"),
+        "disallowed-types = [{ path = \"std::sync::Mutex\", reason = \"forbidden in test\" }]\n",
+    )
+    .unwrap();
+
+    let denied = corgi_store_command(
+        &workspace,
+        "clippy",
+        ["--workspace", "--", "-Dclippy::disallowed_types"],
+        &store,
+    )
+    .env("CLIPPY_CONF_DIR", &conf_dir)
+    .output()
+    .expect("failed to invoke corgi clippy");
+    assert_failure(&denied, "corgi clippy after updating CLIPPY_CONF_DIR");
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        stderr.contains("forbidden in test"),
+        "expected disallowed-type diagnostic from CLIPPY_CONF_DIR:\n{stderr}"
+    );
+}
+
+#[test]
 fn clippy_all_targets_checks_examples_tests_and_custom_benchmarks() {
     let fixture = fixture_path("clippy-all-targets");
     run_corgi(
@@ -5132,7 +5189,6 @@ fn thin_lto_builds_and_runs_across_crate_boundaries() {
     assert_success(&check, "corgi check --release with thin LTO");
 }
 
-
 #[test]
 fn host_scoped_tools_select_the_matching_host_and_skip_others() {
     use std::os::unix::fs::PermissionsExt;
@@ -5154,10 +5210,23 @@ fn host_scoped_tools_select_the_matching_host_and_skip_others() {
     };
 
     // Package a tiny executable tool archive and compute its real sha256.
+    // Resolve `sh` from PATH so the shebang works inside Nix sandboxes where
+    // `/bin/sh` is not mounted.
+    let sh_path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|directory| directory.join("sh"))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("/bin/sh"));
     let tool_stage = directory.path.join("tool-stage");
     fs::create_dir_all(tool_stage.join("bin")).unwrap();
     let script = tool_stage.join("bin/mytool");
-    fs::write(&script, "#!/bin/sh\nprintf 'hello-from-host-tool\\n'\n").unwrap();
+    fs::write(
+        &script,
+        format!(
+            "#!{}\nprintf 'hello-from-host-tool\\n'\n",
+            sh_path.display()
+        ),
+    )
+    .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let archive = directory.path.join("mytool.tar.gz");
     let tar = Command::new("tar")

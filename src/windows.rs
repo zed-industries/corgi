@@ -265,8 +265,14 @@ fn plan(config: &DriverConfig, tool: &str, args: &[OsString]) -> Result<Invocati
                 command.arg(format!("/LIBPATH:{}", dir.display()));
             }
             // Silence missing Microsoft CRT PDBs (LNK4099), keep PE timestamps
-            // deterministic, and store only the bare PDB filename in the PE.
-            command.args(["/ignore:4099", "/Brepro", "/PDBALTPATH:%_PDB%"]);
+            // deterministic, store only the bare PDB filename in the PE, and
+            // avoid recording the build directory as the PDB's base source path.
+            command.args([
+                "/ignore:4099",
+                "/Brepro",
+                "/PDBALTPATH:%_PDB%",
+                "/PDBSOURCEPATH:.",
+            ]);
             let forwarded = if args.len() >= 2
                 && args[0] == OsStr::new("-flavor")
                 && args[1] == OsStr::new("link")
@@ -449,5 +455,6 @@ mod tests {
         assert!(passed.contains(&"/ignore:4099".to_string()));
         assert!(passed.contains(&"/Brepro".to_string()));
         assert!(passed.contains(&"/PDBALTPATH:%_PDB%".to_string()));
+        assert!(passed.contains(&"/PDBSOURCEPATH:.".to_string()));
     }
 }
