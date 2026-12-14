@@ -15,6 +15,7 @@ mod report;
 mod sandbox;
 mod self_update;
 mod store;
+mod windows;
 mod zig;
 
 use anyhow::Result;
@@ -62,6 +63,9 @@ fn real_main() -> Result<()> {
     }
     if macos::is_driver_invocation(&argv) {
         return macos::run_driver_invocation(&argv);
+    }
+    if windows::is_driver_invocation(&argv) {
+        return windows::run_driver_invocation(&argv);
     }
     if pkg_config::is_invocation(&argv) {
         return pkg_config::run_invocation(&argv);

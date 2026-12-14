@@ -162,6 +162,113 @@ assert cputype == 0x0100000C, f"expected ARM64 cputype, got {cputype:#x}"
 EOF
 done
 
+# Cross-compiling from Linux to Windows MSVC uses xwin's pinned Windows SDK and
+# CRT, Zig clang-cl, zig rc, and Rust's lld-link without a Windows host.
+windows_fixture="$temp_root/windows-fixture"
+mkdir -p "$windows_fixture/src"
+cp rust-toolchain.toml "$windows_fixture/"
+cat > "$windows_fixture/Cargo.toml" <<'EOF'
+[package]
+name = "windows-fixture"
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+lto = "thin"
+EOF
+cat > "$windows_fixture/corgi.toml" <<'EOF'
+[extra-inputs]
+windows-fixture = ["answer.c", "app.rc"]
+EOF
+cat > "$windows_fixture/answer.c" <<'EOF'
+#include <windows.h>
+#include <stdint.h>
+int32_t win_answer(void) { return 42; }
+EOF
+cat > "$windows_fixture/app.rc" <<'EOF'
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "ProductName", "windows-fixture"
+    END
+  END
+END
+EOF
+cat > "$windows_fixture/build.rs" <<'EOF'
+use std::{env, path::PathBuf, process::Command};
+
+fn main() {
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let object = out_dir.join("answer.obj");
+    assert!(Command::new(env::var("CC").unwrap())
+        .args(["/c", "answer.c"])
+        .arg(format!("/Fo{}", object.display()))
+        .status()
+        .unwrap()
+        .success());
+    println!("cargo::rustc-link-arg={}", object.display());
+
+    let rc = env::var("RC").unwrap();
+    let probe = Command::new(&rc).args(["-V", "/?"]).output().unwrap();
+    let probe_text = String::from_utf8_lossy(&probe.stdout);
+    assert!(probe_text.contains("OVERVIEW: LLVM Resource Converter"));
+    assert!(probe_text.contains("no-preprocess"));
+
+    let resource = out_dir.join("app.res");
+    assert!(Command::new(&rc)
+        .args(["/fo"])
+        .arg(&resource)
+        .args(["/C", "65001", "/no-preprocess", "--", "app.rc"])
+        .status()
+        .unwrap()
+        .success());
+    println!("cargo::rustc-link-arg={}", resource.display());
+}
+EOF
+cat > "$windows_fixture/src/main.rs" <<'EOF'
+unsafe extern "C" {
+    fn win_answer() -> i32;
+}
+
+fn main() {
+    println!("{}", unsafe { win_answer() });
+}
+EOF
+
+cargo generate-lockfile --offline --manifest-path "$windows_fixture/Cargo.toml"
+for win_target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
+  for profile_flag in "" "--release"; do
+    (cd "$windows_fixture" && "$self_bin" build \
+      --target "$win_target" \
+      ${profile_flag:+$profile_flag} \
+      --target-dir "$temp_root/windows-target")
+  done
+done
+python3 - "$temp_root/windows-target" <<'EOF'
+import pathlib, struct, sys
+root = pathlib.Path(sys.argv[1])
+expected = {
+    "x86_64-pc-windows-msvc": 0x8664,
+    "aarch64-pc-windows-msvc": 0xAA64,
+}
+for target, machine in expected.items():
+    for profile in ("debug", "release"):
+        exe = root / target / profile / "windows-fixture.exe"
+        data = exe.read_bytes()
+        assert data[:2] == b"MZ", f"{exe}: missing MZ header"
+        pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+        assert data[pe_offset:pe_offset + 4] == b"PE\0\0", f"{exe}: missing PE signature"
+        actual_machine = struct.unpack_from("<H", data, pe_offset + 4)[0]
+        assert actual_machine == machine, f"{exe}: expected machine {machine:#x}, got {actual_machine:#x}"
+    pdb = root / target / "debug" / "windows_fixture.pdb"
+    assert pdb.is_file(), f"missing debug PDB at {pdb}"
+    assert pdb.read_bytes().startswith(b"Microsoft C/C++ MSF 7.00"), f"{pdb}: invalid MSF PDB header"
+EOF
+
 # A declared [libraries] sysroot: the build script finds zlib through Corgi's
 # pkg-config and the link resolves -lz from the sysroot. zlib1g-dev's libz.so
 # is an absolute symlink, so this also covers rewriting it into the sysroot.

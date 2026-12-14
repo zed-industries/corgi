@@ -667,6 +667,8 @@ enum ResolvedToolchain {
         libclang_path: Option<String>,
         /// Pinned macOS target toolchain when cross-compiling to Apple Darwin.
         darwin: Option<Box<MacosRuntime>>,
+        /// Pinned Windows MSVC target toolchain when cross-compiling to Windows.
+        windows: Option<Box<WindowsRuntime>>,
     },
 }
 
@@ -691,6 +693,15 @@ impl ResolvedToolchain {
         }
     }
 
+    fn windows_runtime(&self, platform: &str) -> Option<&WindowsRuntime> {
+        match self {
+            Self::ManagedLinux { windows, .. } => windows
+                .as_deref()
+                .filter(|runtime| runtime.platform == platform),
+            Self::Supplied(_) | Self::ManagedDarwin(_) => None,
+        }
+    }
+
     fn linux_runtime(&self) -> Option<&ZigRuntime> {
         match self {
             Self::ManagedLinux { runtime, .. } => Some(runtime),
@@ -703,13 +714,14 @@ impl ResolvedToolchain {
         channel: &str,
         zig_identity: &str,
     ) -> Result<(String, crate::report::ToolchainInput)> {
-        let ((cc, ld, sdk), macos_identity, libclang_identity) = match self {
+        let ((cc, ld, sdk), macos_identity, libclang_identity, windows_identity) = match self {
             Self::Supplied(native) => (
                 (
                     native.compiler_version.trim().to_string(),
                     format!("{} (native Clang link driver)", native.compiler.display()),
                     format!("supplied toolchain inputs {}", native.identity),
                 ),
+                String::new(),
                 String::new(),
                 String::new(),
             ),
@@ -731,6 +743,7 @@ impl ResolvedToolchain {
                     darwin_toolchain_identity(channel),
                     macos_identity,
                     libclang_identity,
+                    String::new(),
                 )
             }
             Self::ManagedLinux {
@@ -738,6 +751,7 @@ impl ResolvedToolchain {
                 host_dependencies,
                 libclang_path,
                 darwin,
+                windows,
             } => (
                 (
                     format!("zig clang {}", crate::zig::VERSION),
@@ -755,11 +769,18 @@ impl ResolvedToolchain {
                     .as_ref()
                     .map(|_| format!("llvm-tools-{}", crate::zig::VERSION))
                     .unwrap_or_default(),
+                windows
+                    .as_ref()
+                    .map(|runtime| runtime.identity.clone())
+                    .unwrap_or_default(),
             ),
         };
-        let identity = format!(
+        let mut identity = format!(
             "cc: {cc}\nld: {ld}\nsdk: {sdk}\nzig: {zig_identity}\nmacos: {macos_identity}\nlibclang: {libclang_identity}"
         );
+        if !windows_identity.is_empty() {
+            identity.push_str(&format!("\nwindows: {windows_identity}"));
+        }
         Ok((identity, crate::report::ToolchainInput { cc, ld, sdk }))
     }
 }
@@ -901,6 +922,45 @@ impl MacosRuntime {
             ("CXX", "c++"),
             ("AR", "ar"),
             ("RANLIB", "ranlib"),
+        ] {
+            environment.push((variable.into(), directory.join(tool).display().to_string()));
+        }
+        environment
+    }
+}
+
+struct WindowsRuntime {
+    platform: String,
+    directory: PathBuf,
+    logical_directory: PathBuf,
+    config: crate::windows::DriverConfig,
+    bindgen_args: String,
+    identity: String,
+}
+
+impl WindowsRuntime {
+    fn env_directory(&self, purpose: EnvironmentPurpose) -> &Path {
+        match purpose {
+            EnvironmentPurpose::ActionKey => &self.logical_directory,
+            EnvironmentPurpose::Execution => &self.directory,
+        }
+    }
+
+    fn environment_for(&self, directory: &Path) -> Vec<(String, String)> {
+        let mut environment = vec![
+            (
+                "PATH".into(),
+                format!("{}:/usr/bin:/bin", directory.display()),
+            ),
+            ("INCLUDE".into(), self.config.include_env()),
+            ("LIB".into(), self.config.lib_env()),
+            ("BINDGEN_EXTRA_CLANG_ARGS".into(), self.bindgen_args.clone()),
+        ];
+        for (variable, tool) in [
+            ("CC", "clang-cl"),
+            ("CXX", "clang-cl"),
+            ("AR", "llvm-lib"),
+            ("RC", "llvm-rc"),
         ] {
             environment.push((variable.into(), directory.join(tool).display().to_string()));
         }
@@ -3538,6 +3598,179 @@ fn ensure_darwin_compiler_rt(store: &Store) -> Result<PathBuf> {
     crate::libclang::compiler_rt_dir(&dest)
 }
 
+fn ensure_xwin_executable(store: &Store, host: &str) -> Result<PathBuf> {
+    let asset = crate::windows::xwin_asset(host)?;
+    let spec = ToolSpec {
+        name: "xwin".to_string(),
+        version: crate::windows::XWIN_VERSION.to_string(),
+        url: asset.url.to_string(),
+        sha256: asset.sha256.to_string(),
+        bin: format!("{}/xwin", asset.archive_root),
+        command: None,
+        path: String::new(),
+        env: String::new(),
+        packages: Vec::new(),
+        targets: Vec::new(),
+        hosts: Vec::new(),
+        auth: String::new(),
+    };
+    ensure_tool(store, &spec)
+}
+
+fn ensure_windows_sdk(store: &Store, host: &str) -> Result<PathBuf> {
+    let dest = store
+        .root
+        .join("tools")
+        .join(crate::windows::sdk_dir_name());
+    if crate::windows::validate_sdk(&dest).is_ok() {
+        touch_tool_marker(&dest);
+        return Ok(dest);
+    }
+    let xwin = ensure_xwin_executable(store, host)?;
+    status!(
+        "Installing",
+        "Windows SDK {} + CRT {} via xwin",
+        crate::windows::SDK_VERSION,
+        crate::windows::CRT_VERSION
+    );
+    let staging = store.tmp_path("windows-sdk");
+    fs::create_dir_all(&staging)?;
+    let st = Command::new(&xwin)
+        .args([
+            "--accept-license",
+            "--manifest-version",
+            crate::windows::MANIFEST_VERSION,
+            "--sdk-version",
+            crate::windows::SDK_VERSION,
+            "--crt-version",
+            crate::windows::CRT_VERSION,
+            "--arch",
+            crate::windows::SDK_ARCHES,
+            "--temp",
+            "splat",
+            "--output",
+        ])
+        .arg(&staging)
+        .status()
+        .with_context(|| format!("running {}", xwin.display()))?;
+    if !st.success() {
+        fs::remove_dir_all(&staging).ok();
+        bail!("xwin splat failed with {st}");
+    }
+    crate::windows::validate_sdk(&staging)?;
+    fs::create_dir_all(dest.parent().unwrap())?;
+    match fs::rename(&staging, &dest) {
+        Ok(()) => {}
+        Err(_) if crate::windows::validate_sdk(&dest).is_ok() => {
+            fs::remove_dir_all(&staging).ok();
+        }
+        Err(error) => {
+            fs::remove_dir_all(&staging).ok();
+            return Err(error).context("publishing Windows SDK");
+        }
+    }
+    touch_tool_marker(&dest);
+    Ok(dest)
+}
+
+fn ensure_windows(
+    store: &Store,
+    host: &str,
+    platform: &str,
+    sysroot: &Path,
+) -> Result<WindowsRuntime> {
+    let win_target = crate::windows::target(platform)
+        .with_context(|| format!("unsupported Windows cross-compilation target `{platform}`"))?;
+    let asset = crate::zig::asset(host)?;
+    let zig = ensure_zig_executable(store, host)?;
+    let sdk = ensure_windows_sdk(store, host)?;
+    let linker = sysroot.join(format!("lib/rustlib/{host}/bin/gcc-ld/lld-link"));
+    ensure!(
+        linker.is_file(),
+        "pinned Rust toolchain is missing lld-link at {}",
+        linker.display()
+    );
+    let config = crate::windows::DriverConfig {
+        zig,
+        sdk: sdk.clone(),
+        linker,
+        target: win_target.rust.into(),
+        arch: win_target.arch.into(),
+    };
+    let bindgen_args = config
+        .bindgen_args()?
+        .into_iter()
+        .map(|argument| {
+            let argument = argument.to_string_lossy();
+            format!("'{}'", argument.replace('\'', "'\\''"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let contents = serde_json::to_vec(&config)?;
+    let identity = wrapper_identity(
+        TOOL_VERSION,
+        (
+            &contents,
+            crate::windows::DRIVER_VERSION,
+            asset.sha256,
+            crate::windows::SDK_VERSION,
+            crate::windows::CRT_VERSION,
+        ),
+    )?;
+    let directory = wrapper_directory(store, "windows-wrappers", &identity)?;
+    let logical_directory = logical_wrapper_directory(store, "windows-wrappers", &identity);
+    let wrapper_complete = |dir: &Path| {
+        dir.join("driver").is_file()
+            && dir.join(crate::windows::CONFIG_FILE).is_file()
+            && dir.join("toolchain.cmake").is_file()
+    };
+    if !wrapper_complete(&directory) {
+        let staging = store.tmp_path("windows-wrappers");
+        fs::create_dir_all(&staging)?;
+        let driver = std::env::current_exe()?.canonicalize()?;
+        fs::copy(driver, staging.join("driver"))?;
+        for tool in crate::windows::WRAPPERS {
+            crate::platform::symlink("driver", staging.join(tool))?;
+        }
+        fs::write(staging.join(crate::windows::CONFIG_FILE), contents)?;
+        let cmake_contents = format!(
+            "set(CMAKE_SYSTEM_NAME Windows)\n\
+             set(CMAKE_SYSTEM_PROCESSOR {})\n\
+             set(CMAKE_C_COMPILER \"{}\")\n\
+             set(CMAKE_CXX_COMPILER \"{}\")\n\
+             set(CMAKE_AR \"{}\")\n\
+             set(CMAKE_LINKER \"{}\")\n\
+             set(CMAKE_RC_COMPILER \"{}\")\n\
+             set(CMAKE_MT \"\")\n\
+             set(CMAKE_C_COMPILER_WORKS 1)\n\
+             set(CMAKE_CXX_COMPILER_WORKS 1)\n",
+            win_target.cmake_processor,
+            directory.join("clang-cl").display(),
+            directory.join("clang-cl").display(),
+            directory.join("llvm-lib").display(),
+            directory.join("lld-link").display(),
+            directory.join("llvm-rc").display(),
+        );
+        fs::write(staging.join("toolchain.cmake"), cmake_contents)?;
+        match fs::rename(&staging, &directory) {
+            Ok(()) => {}
+            Err(_) if wrapper_complete(&directory) => {
+                fs::remove_dir_all(staging)?;
+            }
+            Err(error) => return Err(error).context("publishing Windows wrappers"),
+        }
+    }
+    touch_tool_marker(&directory);
+    Ok(WindowsRuntime {
+        platform: platform.into(),
+        directory,
+        logical_directory,
+        config,
+        bindgen_args,
+        identity,
+    })
+}
+
 fn ensure_zig_executable(store: &Store, host: &str) -> Result<PathBuf> {
     let asset = crate::zig::asset(host)?;
     let archive_root = crate::zig::archive_root(&asset);
@@ -4456,7 +4689,13 @@ fn select_toolchain(
             let supported_managed_darwin = source == ToolchainSource::Managed
                 && host_platform == HostPlatform::Linux
                 && target == "aarch64-apple-darwin";
-            if crate::zig::target(target)?.is_none() && !supported_managed_darwin {
+            let supported_managed_windows = source == ToolchainSource::Managed
+                && host_platform == HostPlatform::Linux
+                && crate::windows::is_supported_target(target);
+            if crate::zig::target(target)?.is_none()
+                && !supported_managed_darwin
+                && !supported_managed_windows
+            {
                 bail!("toolchain does not support target {target} from host {host}; select a supported Zig target");
             }
         }
@@ -6442,9 +6681,9 @@ fn build_inner(
         .or_else(|| {
             (host_platform == HostPlatform::Linux
                 && toolchain_source == ToolchainSource::Managed
-                && target
-                    .as_deref()
-                    .is_none_or(|t| !t.ends_with("-apple-darwin")))
+                && target.as_deref().is_none_or(|t| {
+                    !t.ends_with("-apple-darwin") && !crate::windows::is_supported_target(t)
+                }))
             .then_some(host_guess.as_str())
         })
         .map(|target| ensure_zig(&store, &host_guess, target, &corgi_toml.libraries))
@@ -6521,11 +6760,30 @@ fn build_inner(
                 } else {
                     None
                 };
+                let windows = if let Some(windows_target) = target
+                    .as_deref()
+                    .filter(|t| crate::windows::is_supported_target(t))
+                {
+                    let mut windows =
+                        ensure_windows(&store, &host, windows_target, &rust_toolchain)?;
+                    if let Some(llvm_tools) = llvm_tools.as_deref() {
+                        let resource_dir = crate::libclang::resource_dir(llvm_tools)?;
+                        windows.bindgen_args = format!(
+                            "'-resource-dir' '{}' {}",
+                            resource_dir.display().to_string().replace('\'', "'\\''"),
+                            windows.bindgen_args
+                        );
+                    }
+                    Some(Box::new(windows))
+                } else {
+                    None
+                };
                 ResolvedToolchain::ManagedLinux {
                     runtime,
                     host_dependencies,
                     libclang_path: libclang,
                     darwin,
+                    windows,
                 }
             }
         },
@@ -7975,6 +8233,14 @@ impl Ctx {
         let destination = self.target_dir.join(relative.strip_prefix("target")?);
         self.store
             .export_with_debug(&output.hash, &destination, true, &objects)?;
+        if output.name.ends_with(".exe") {
+            if let Some(pdb) = res.outputs.iter().find(|o| o.name.ends_with(".pdb")) {
+                let pdb_name = format!("{}.pdb", self.units[index].target.name.replace('-', "_"));
+                let pdb_destination = destination.with_file_name(pdb_name);
+                self.store
+                    .export_with_debug(&pdb.hash, &pdb_destination, false, &[])?;
+            }
+        }
         Ok(destination)
     }
 
@@ -11775,8 +12041,18 @@ fn compile(
             );
         }
     }
+    if let Some(runtime) = ctx.toolchain.windows_runtime(unit_platform) {
+        if is_linking(ctx, uidx) {
+            cmd.arg("-C").arg(format!(
+                "linker={}",
+                runtime.directory.join("rust-linker").display()
+            ));
+            cmd.arg("-C").arg("linker-flavor=msvc");
+        }
+    }
     if let Some(runtime) = ctx.toolchain.linux_runtime() {
         if ctx.toolchain.darwin_runtime(unit_platform).is_none()
+            && ctx.toolchain.windows_runtime(unit_platform).is_none()
             && (unit.host || ctx.target.is_none() || ctx.zig.is_none())
         {
             cmd.arg("-C")
@@ -12001,6 +12277,7 @@ fn compile(
             continue;
         }
         let exe = !name.contains('.')
+            || name.ends_with(".exe")
             || name.ends_with(".dylib")
             || name.ends_with(".so")
             || name.ends_with(".dll");
@@ -12120,11 +12397,12 @@ fn build_script_environment<'a>(
     if let ResolvedToolchain::ManagedDarwin(managed) = &ctx.toolchain {
         env.extend(managed.build_script_environment(&platform, &ctx.host, purpose));
     }
-    let target_darwin = match &ctx.toolchain {
+    let (target_darwin, target_windows) = match &ctx.toolchain {
         ResolvedToolchain::ManagedLinux {
             runtime,
             libclang_path,
             darwin,
+            windows,
             ..
         } => {
             if let Some(path) = libclang_path {
@@ -12134,13 +12412,18 @@ fn build_script_environment<'a>(
                 .as_deref()
                 .filter(|darwin| !unit.host && darwin.platform == platform)
             {
-                Some((runtime, darwin))
+                (Some((runtime, darwin)), None)
+            } else if let Some(windows) = windows
+                .as_deref()
+                .filter(|windows| !unit.host && windows.platform == platform)
+            {
+                (None, Some((runtime, windows)))
             } else {
                 env.extend(runtime.build_script_environment(purpose));
-                None
+                (None, None)
             }
         }
-        _ => None,
+        _ => (None, None),
     };
     // A supplied compiler belongs to the host. Target tools must take precedence,
     // including when only the glibc version differs from the host.
@@ -12197,6 +12480,43 @@ fn build_script_environment<'a>(
             ] {
                 env.push((name.to_string(), toolchain.clone()));
             }
+        }
+    }
+    if let Some((host_runtime, windows)) = target_windows {
+        env.retain(|(name, _)| name != "BINDGEN_EXTRA_CLANG_ARGS");
+        let host_directory = host_runtime.env_directory(purpose);
+        for (name, file) in [
+            ("HOST_CC", "cc"),
+            ("HOST_CXX", "c++"),
+            ("HOST_AR", "ar"),
+            ("HOST_RANLIB", "ranlib"),
+        ] {
+            env.push((name.into(), host_directory.join(file).display().to_string()));
+        }
+        let windows_directory = windows.env_directory(purpose);
+        env.extend(windows.environment_for(windows_directory));
+        let target_environment = windows.platform.replace('-', "_");
+        for (variable, tool) in [
+            ("CC", "clang-cl"),
+            ("CXX", "clang-cl"),
+            ("AR", "llvm-lib"),
+            ("RC", "llvm-rc"),
+        ] {
+            env.push((
+                format!("{variable}_{target_environment}"),
+                windows_directory.join(tool).display().to_string(),
+            ));
+        }
+        let toolchain = windows_directory
+            .join("toolchain.cmake")
+            .display()
+            .to_string();
+        for name in [
+            "CMAKE_TOOLCHAIN_FILE",
+            "TARGET_CMAKE_TOOLCHAIN_FILE",
+            &format!("CMAKE_TOOLCHAIN_FILE_{target_environment}"),
+        ] {
+            env.push((name.to_string(), toolchain.clone()));
         }
     }
     if let Some((zig, target)) = target_zig {
@@ -12994,6 +13314,7 @@ mod build_platform_tests {
             host_dependencies: "host-deps".into(),
             libclang_path: None,
             darwin: Some(Box::new(darwin)),
+            windows: None,
         };
         assert!(toolchain.darwin_runtime("aarch64-apple-darwin").is_some());
         assert!(toolchain.darwin_runtime("x86_64-apple-darwin").is_none());
