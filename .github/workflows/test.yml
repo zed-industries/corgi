@@ -58,7 +58,8 @@ jobs:
       - name: Build Corgi
         env:
           CORGI_STORE: /Volumes/cache/corgi
-        run: "$BOOTSTRAP_CORGI" build --locked --bin corgi
+        run: |
+          "$BOOTSTRAP_CORGI" build --locked --bin corgi
       - name: Run end-to-end tests
         env:
           CORGI_STORE: ${{ runner.temp }}/corgi-integration
