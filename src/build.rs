@@ -3634,8 +3634,15 @@ fn ensure_windows_sdk(store: &Store, host: &str) -> Result<PathBuf> {
         crate::windows::CRT_VERSION
     );
     let staging = store.tmp_path("windows-sdk");
+    let xwin_cache = store.tmp_path("xwin-cache");
+    let _xwin_cache_cleanup = compiler_race::Staging(vec![xwin_cache.clone()]);
     fs::create_dir_all(&staging)?;
+    fs::create_dir_all(&xwin_cache)?;
+    // Keep xwin's unpack cache on the same filesystem as `staging` so splat
+    // can rename unpacked SDK files into `staging` without EXDEV when
+    // CORGI_STORE lives on a separate cache volume from `/tmp`.
     let st = Command::new(&xwin)
+        .env("TMPDIR", &xwin_cache)
         .args([
             "--accept-license",
             "--manifest-version",
@@ -3646,10 +3653,10 @@ fn ensure_windows_sdk(store: &Store, host: &str) -> Result<PathBuf> {
             crate::windows::CRT_VERSION,
             "--arch",
             crate::windows::SDK_ARCHES,
-            "--temp",
-            "splat",
-            "--output",
+            "--cache-dir",
         ])
+        .arg(&xwin_cache)
+        .args(["splat", "--output"])
         .arg(&staging)
         .status()
         .with_context(|| format!("running {}", xwin.display()))?;
