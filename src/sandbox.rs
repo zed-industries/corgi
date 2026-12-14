@@ -15,7 +15,7 @@ pub(crate) enum Sandbox {
 impl Sandbox {
     pub(crate) fn name(&self) -> &'static str {
         match self {
-            Self::Linux(_) => "bubblewrap",
+            Self::Linux(_) => "linux",
             Self::Darwin(_) => "seatbelt",
         }
     }

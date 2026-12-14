@@ -30,9 +30,22 @@ int answer(void) { return 42; }
 int glibc_minor(void) { return __GLIBC_MINOR__; }
 EOF
 cat > "$fixture/build.rs" <<'EOF'
-use std::{env, path::PathBuf, process::Command};
+use std::{env, fs, path::Path, path::PathBuf, process::Command};
 
 fn main() {
+    assert!(!Path::new("/etc").exists(), "sandbox must hide /etc");
+    assert!(
+        fs::write("/sandbox-escape-test", "bad").is_err(),
+        "sandbox root / must be read-only"
+    );
+    assert!(
+        fs::write("answer.c", "bad").is_err(),
+        "sandbox source inputs must be read-only"
+    );
+    assert!(
+        std::net::TcpListener::bind("127.0.0.1:0").is_err(),
+        "sandbox must deny sockets via seccomp"
+    );
     assert!(Command::new("sh").args(["-c", "true"]).status().unwrap().success());
     let object = PathBuf::from(env::var("OUT_DIR").unwrap()).join("answer.o");
     assert!(Command::new(env::var("CC").unwrap())

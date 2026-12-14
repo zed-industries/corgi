@@ -57,6 +57,9 @@ fn main() {
 
 fn real_main() -> Result<()> {
     let argv: Vec<_> = std::env::args_os().collect();
+    if sandbox::linux::is_sandbox_invocation(&argv) {
+        return sandbox::linux::run_sandbox_invocation(&argv);
+    }
     if macos::is_driver_invocation(&argv) {
         return macos::run_driver_invocation(&argv);
     }

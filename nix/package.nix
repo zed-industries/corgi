@@ -5,7 +5,6 @@
   makeWrapper,
   apple-sdk_15,
   bash,
-  bubblewrap,
   coreutils,
   curl,
   git,
@@ -25,8 +24,7 @@ let
     git
     gnutar
     nix
-  ]
-  ++ lib.optional stdenv.hostPlatform.isLinux bubblewrap;
+  ];
   commonArgs = {
     pname = "corgi";
     inherit (manifest.package) version;
