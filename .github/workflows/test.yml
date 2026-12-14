@@ -17,16 +17,21 @@ jobs:
       CORGI_STORE: /Volumes/cache/corgi
     steps:
       - uses: namespacelabs/nscloud-checkout-action@445c25d7009680597d73eb03c4e1cd5be522ed73 # v9.0.0
-      - uses: namespacelabs/nscloud-cache-action@v1
+      - uses: actions/setup-python@v6
         with:
-          cache: rust
-          path: ~/.rustup
-      - name: Install stable Rust
+          python-version: "3.x"
+      - name: Install bootstrap Corgi
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
+          curl -fsSL https://github.com/zed-industries/corgi/releases/latest/download/install.sh \
+            | CORGI_INSTALL_DIR="$RUNNER_TEMP/corgi-bootstrap/bin" sh
+          echo "BOOTSTRAP_CORGI=$RUNNER_TEMP/corgi-bootstrap/bin/corgi" >> "$GITHUB_ENV"
+      - name: Configure private cache reads
+        env:
+          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_ACCESS_KEY_ID }}
+          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
+        run: python3 ci/configure-cache-credentials.py
       - name: Build Corgi
-        run: cargo build --locked
+        run: "$BOOTSTRAP_CORGI" build --locked --bin corgi
       - name: Run unit tests
         run: ./target/debug/corgi test --bin corgi
 
@@ -36,24 +41,23 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: namespacelabs/nscloud-checkout-action@445c25d7009680597d73eb03c4e1cd5be522ed73 # v9.0.0
-      - uses: namespacelabs/nscloud-cache-action@v1
-        with:
-          cache: rust
-          path: ~/.rustup
       - uses: actions/setup-python@v6
         with:
           python-version: "3.x"
-      - name: Install stable Rust
+      - name: Install bootstrap Corgi
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-      - name: Build Corgi
-        run: cargo build --locked
+          curl -fsSL https://github.com/zed-industries/corgi/releases/latest/download/install.sh \
+            | CORGI_INSTALL_DIR="$RUNNER_TEMP/corgi-bootstrap/bin" sh
+          echo "BOOTSTRAP_CORGI=$RUNNER_TEMP/corgi-bootstrap/bin/corgi" >> "$GITHUB_ENV"
       - name: Configure private cache reads
         env:
           CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_ACCESS_KEY_ID }}
           CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
         run: python3 ci/configure-cache-credentials.py
+      - name: Build Corgi
+        env:
+          CORGI_STORE: /Volumes/cache/corgi
+        run: "$BOOTSTRAP_CORGI" build --locked --bin corgi
       - name: Run end-to-end tests
         env:
           CORGI_STORE: ${{ runner.temp }}/corgi-integration
@@ -90,20 +94,36 @@ jobs:
     runs-on:
       - namespace-profile-delta-small;overrides.cache-tag=corgi-linux
     timeout-minutes: 20
+    env:
+      CORGI_STORE: /cache/corgi
     steps:
       - uses: namespacelabs/nscloud-checkout-action@445c25d7009680597d73eb03c4e1cd5be522ed73 # v9.0.0
-      - uses: namespacelabs/nscloud-cache-action@v1
+      - uses: actions/setup-python@v6
         with:
-          cache: rust
-          path: ~/.rustup
-
-      - name: Build bootstrap Corgi
+          python-version: "3.x"
+      - name: Install bootstrap Corgi
         run: |
-          rustup set profile minimal
-          cargo build --locked --bin corgi
-
+          mkdir -p "$CORGI_STORE"
+          curl -fsSL https://github.com/zed-industries/corgi/releases/latest/download/install.sh \
+            | CORGI_INSTALL_DIR="$RUNNER_TEMP/corgi-bootstrap/bin" sh
+          echo "BOOTSTRAP_CORGI=$RUNNER_TEMP/corgi-bootstrap/bin/corgi" >> "$GITHUB_ENV"
+      - name: Configure private cache reads
+        env:
+          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_ACCESS_KEY_ID }}
+          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
+        run: python3 ci/configure-cache-credentials.py
+      - name: Build Corgi
+        env:
+          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_ACCESS_KEY_ID }}
+          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
+        run: |
+          if [ "$GITHUB_REF" = "refs/heads/main" ] && [ -n "${CORGI_R2_ACCESS_KEY_ID:-}" ] && [ -n "${CORGI_R2_SECRET_ACCESS_KEY:-}" ]; then
+            CORGI_R2_WRITE_URL="https://9a5426ad4c05881db7cff829de5f13e4.r2.cloudflarestorage.com/corgi-build-cache" \
+              "$BOOTSTRAP_CORGI" build --locked --bin corgi --upload
+          else
+            "$BOOTSTRAP_CORGI" build --locked --bin corgi
+          fi
       - name: Run Linux unit tests on Namespace
         run: ./target/debug/corgi test --bin corgi
-
       - name: Self-host and compile C in the sandbox on Namespace
         run: bash ci/linux-smoke.sh
