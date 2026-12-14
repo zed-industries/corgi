@@ -2485,7 +2485,6 @@ fn main() {
 
 /// The pinned Zig version, read from src/zig.rs, so the test names the same
 /// store directory Corgi does without duplicating the constant.
-#[cfg(target_os = "macos")]
 fn corgi_zig_version() -> String {
     let source = fs::read_to_string(std::env::current_dir().unwrap().join("src/zig.rs")).unwrap();
     source
