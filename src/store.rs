@@ -675,7 +675,11 @@ impl Store {
         match fs::hard_link(&src, &dest) {
             Ok(()) => {}
             Err(_) if dest.exists() => {}
-            Err(e) => return Err(e).with_context(|| format!("materialize {}", dest.display())),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("materialize {} from {}", dest.display(), src.display())
+                });
+            }
         }
         Ok(dest)
     }
@@ -702,7 +706,11 @@ impl Store {
         match fs::hard_link(&src, dest) {
             Ok(()) => {}
             Err(_) if dest.exists() => {}
-            Err(e) => return Err(e).with_context(|| format!("materialize {}", dest.display())),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("materialize {} from {}", dest.display(), src.display())
+                });
+            }
         }
         Ok(())
     }

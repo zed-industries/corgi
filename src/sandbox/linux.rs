@@ -585,13 +585,26 @@ pub fn run_sandbox_invocation(argv: &[OsString]) -> Result<()> {
 
     install_seccomp_filter()?;
 
-    let error = Command::new(&plan.program).args(&plan.program_args).exec();
-    Err(error).with_context(|| {
-        format!(
-            "executing sandboxed program {}",
-            Path::new(&plan.program).display()
-        )
-    })
+    // Retry `ETXTBSY` briefly: on Linux, a concurrent thread in the parent
+    // Corgi process can `fork()` while a freshly built/staged executable's
+    // write fd is still open before that sibling child's `exec()` closes
+    // `O_CLOEXEC` descriptors.
+    let mut delay = std::time::Duration::from_millis(5);
+    for attempt in 0..10 {
+        let error = Command::new(&plan.program).args(&plan.program_args).exec();
+        if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 9 {
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(std::time::Duration::from_millis(100));
+            continue;
+        }
+        return Err(error).with_context(|| {
+            format!(
+                "executing sandboxed program {}",
+                Path::new(&plan.program).display()
+            )
+        });
+    }
+    unreachable!()
 }
 
 #[cfg(target_os = "linux")]
