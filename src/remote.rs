@@ -436,7 +436,7 @@ impl Cache {
                 Ok(404) => return Ok(None),
                 Ok(status) => bail!("R2 record inspection returned HTTP {status}"),
                 Err(error) if attempt < 2 && error.is::<TransientRequestFailure>() => {
-                    eprintln!("corgi warning: retrying record inspection: {error:#}");
+                    eprintln!("corgi warning: retrying cache publication: {error:#}");
                     sleep_cancellable(Duration::from_millis(250 * (attempt + 1)), cancel)?;
                 }
                 Err(error) => return Err(error),
@@ -511,15 +511,6 @@ impl Cache {
             );
             if status == 200 {
                 let existing = fs::read(&output.0)?;
-                if let Ok(existing_hashes) = record_hashes(&existing) {
-                    let repairable: Vec<String> = existing_hashes
-                        .into_iter()
-                        .filter(|hash| blobs.iter().any(|blob| blob.hash == hash))
-                        .collect();
-                    if !repairable.is_empty() {
-                        self.repair_blobs(&repairable, blobs, &output.0, config, cancel)?;
-                    }
-                }
                 return Ok(PublishOutcome::AlreadyExists(existing));
             }
             self.repair_blobs(&record_hashes(record)?, blobs, &output.0, config, cancel)?;

@@ -1158,6 +1158,20 @@ fn rejects_incompatible_remote_intermediate_and_rebuilds_locally() {
         "pub fn value() -> u32 { dependency::value() }\n",
     );
     fixture.write(
+        "dependency/Cargo.toml",
+        "[package]\nname = \"dependency\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [dependencies]\ncompiler_gate = { path = \"../compiler-gate\" }\n",
+    );
+    let dep_source_a = format!(
+        "compiler_gate::wait!({:?});\npub fn value() -> u32 {{ 42 }}\n",
+        fixture.release_path()
+    );
+    let dep_source_b = format!(
+        "compiler_gate::wait!({:?});\npub fn value() -> u32 {{ 42 }}\nfn _different_svh() {{}}\n",
+        fixture.release_path()
+    );
+    fixture.write("dependency/src/lib.rs", &dep_source_a);
+    fixture.write(
         "src/main.rs",
         "fn main() { println!(\"{}\", middle::value()); }\n",
     );
@@ -1173,10 +1187,7 @@ fn rejects_incompatible_remote_intermediate_and_rebuilds_locally() {
     let variant_a_objects = fixture.remote.objects.lock().unwrap().bytes.clone();
 
     // Variant B: change dependency's SVH, compile middle against Variant B.
-    fixture.write(
-        "dependency/src/lib.rs",
-        "pub fn value() -> u32 { 42 }\nfn _different_svh() {}\n",
-    );
+    fixture.write("dependency/src/lib.rs", &dep_source_b);
     fixture.run(&["build", "--upload"]);
     let (_, middle_record_b) = fixture.remote.record(|record| {
         record["spec"]["target"]["name"] == "middle"
@@ -1187,7 +1198,7 @@ fn rejects_incompatible_remote_intermediate_and_rebuilds_locally() {
     // Revert source to Variant A, then poison R2: keep dependency(Variant A)
     // alongside middle(Variant A's key, but Variant B's .rmeta/.rlib & dep_digests)
     // and drop app so app must link locally against middle + dependency.
-    fixture.write("dependency/src/lib.rs", "pub fn value() -> u32 { 42 }\n");
+    fixture.write("dependency/src/lib.rs", &dep_source_a);
     let mut poisoned_middle = middle_record_a.clone();
     poisoned_middle["result"]["outputs"] = middle_record_b["result"]["outputs"].clone();
     poisoned_middle["result"]["dep_digests"] = middle_record_b["result"]["dep_digests"].clone();
@@ -1196,11 +1207,6 @@ fn rejects_incompatible_remote_intermediate_and_rebuilds_locally() {
     {
         let mut objects = fixture.remote.objects.lock().unwrap();
         objects.bytes.clear();
-        for (path, bytes) in variant_a_objects {
-            if path == dep_path_a || path.contains("/blobs/") {
-                objects.bytes.insert(path, bytes);
-            }
-        }
         for (path, bytes) in variant_b_objects {
             if path.contains("/blobs/") {
                 objects.bytes.insert(path, bytes);
@@ -1211,17 +1217,30 @@ fn rejects_incompatible_remote_intermediate_and_rebuilds_locally() {
             .insert(middle_path_a, serde_json::to_vec(&poisoned_middle).unwrap());
     }
 
-    // Cold local store: middle's poisoned R2 candidate must be rejected on
-    // dependency digest mismatch, rebuilt locally against dependency(A), and
-    // app must link and run cleanly instead of failing with E0463.
+    // Gate dependency's local compile on middle's poisoned R2 blobs arriving so
+    // middle is deterministically downloaded and staged before dependency
+    // finishes (eliminating any local-vs-remote race in the test).
     fixture.clear_results();
-    let _ = dep_record_a;
+    let _ = (dep_path_a, dep_record_a, variant_a_objects);
+    let poisoned_blob = poisoned_middle["blobs"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .as_str()
+        .unwrap();
+    fs::remove_file(fixture.release_path()).unwrap();
+    symlink(
+        fixture
+            .store
+            .join("cache")
+            .join(&poisoned_blob[..2])
+            .join(poisoned_blob),
+        fixture.release_path(),
+    )
+    .unwrap();
     fixture.run(&["build"]);
     let report = fixture.report();
-    assert_eq!(
-        report_unit(&report, "dependency", "compile")["cache"]["probe"],
-        "remote"
-    );
     assert_unit_cache(&report, "middle", "compile", "middle", "miss");
     assert!(
         report["remote_downloads"]

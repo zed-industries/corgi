@@ -500,6 +500,12 @@ fn upload_entry_blobs(
 ) -> Result<()> {
     let publication = (|| -> Result<()> {
         validate_record_structure(&entry.record)?;
+        if cache
+            .inspect_record(&entry.record.remote_key, cancel)?
+            .is_some()
+        {
+            return Ok(());
+        }
         let paths = entry
             .record
             .blobs

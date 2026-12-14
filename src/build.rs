@@ -10403,11 +10403,11 @@ fn schedule(
             refresh_artifact_demand(ctx, &mut st, results, &cancel_downloads);
             // Any staged root whose consumers just completed can now install
             // as a terminal hit and cut off its own dependencies.
-            for u in 0..n {
+            for (u, result) in results.iter().enumerate() {
                 if st.staged_remote[u].is_some()
                     && st.wanted[u]
                     && !st.started[u]
-                    && results[u].get().is_none()
+                    && result.get().is_none()
                     && !has_unsatisfied_dependent(u, &st)
                 {
                     st.ready.push(u);
@@ -11174,6 +11174,8 @@ fn expected_outputs(
 /// Run a pipelined rustc, streaming its JSON stderr: the moment the rmeta
 /// artifact is reported, hash it into the cache, hard-link it into the
 /// pool, and wake dependents — while this same rustc continues codegen.
+type StreamedCompileResult = (bool, String, Option<(Arc<ResolvedAction>, String)>);
+
 fn run_rustc_streaming(
     ctx: &Ctx,
     cmd: &mut Command,
@@ -11182,7 +11184,7 @@ fn run_rustc_streaming(
     fire_meta: &(dyn Fn(usize, MetaOut) + Sync),
     race: Option<&compiler_race::Race>,
     stderr_path: &Path,
-) -> Result<(bool, String, Option<(Arc<ResolvedAction>, String)>)> {
+) -> Result<StreamedCompileResult> {
     use std::io::BufRead;
     let pkg_name = &ctx.meta.packages[ctx.units[uidx].pkg].name;
     let mut rendered = String::new();
