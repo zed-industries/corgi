@@ -29,6 +29,7 @@ pub const WRAPPERS: &[&str] = &[
     "xcrun",
     "metal",
     "metallib",
+    "dsymutil",
 ];
 
 pub fn metal_url() -> String {
@@ -217,6 +218,7 @@ pub fn run_driver_invocation(arguments: &[OsString]) -> Result<()> {
         .and_then(|name| name.to_str())
         .context("invalid driver name")?;
     match plan(&config, &directory, tool, &arguments[1..])? {
+        Invocation::Noop => {}
         Invocation::Print(value) => println!("{value}"),
         Invocation::Command(mut command) => {
             #[cfg(unix)]
@@ -232,6 +234,7 @@ pub fn run_driver_invocation(arguments: &[OsString]) -> Result<()> {
 }
 
 enum Invocation {
+    Noop,
     Print(String),
     Command(Command),
 }
@@ -245,15 +248,30 @@ fn plan(
     if tool == "xcrun" {
         return xcrun(config, directory, args);
     }
+    if tool == "dsymutil" {
+        return match &config.dsymutil {
+            Some(dsymutil) => {
+                let mut command = Command::new(dsymutil);
+                command.args(args);
+                Ok(Invocation::Command(command))
+            }
+            // Cross-compiling from Linux has no host dsymutil binary; allow
+            // single-step compile+link invocations with -g (e.g. build-script
+            // helpers) to succeed without emitting a separate .dSYM bundle.
+            None => Ok(Invocation::Noop),
+        };
+    }
     let mut command = match tool {
         "cc" | "clang" | "c++" | "clang++" | "rust-linker" => {
             let mut command = Command::new(&config.zig);
             command.args(["clang", "--no-default-config"]);
             // Clang resolves `dsymutil` by bare name through PATH. Point it at
-            // the pinned copy so a compile-to-image with -g never falls back to
-            // the ambient /usr/bin/dsymutil.
+            // the pinned copy (or our wrapper dir when no host dsymutil exists)
+            // so a compile-to-image with -g never falls back to ambient tools.
             if let Some(bin) = config.dsymutil.as_deref().and_then(Path::parent) {
                 command.env("PATH", bin);
+            } else {
+                command.env("PATH", directory);
             }
             if matches!(tool, "c++" | "clang++") {
                 command.arg("--driver-mode=g++");

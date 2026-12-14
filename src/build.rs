@@ -12588,6 +12588,9 @@ fn build_script_environment<'a>(
     for (name, value) in platform_cfg {
         env.push((name.clone(), value.clone()));
     }
+    if unit.profile.debug_assertions {
+        env.push(("CARGO_CFG_DEBUG_ASSERTIONS".into(), String::new()));
+    }
     let mut features = unit.features.clone();
     features.sort();
     for feature in &features {

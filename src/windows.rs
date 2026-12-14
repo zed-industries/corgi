@@ -163,7 +163,7 @@ impl DriverConfig {
             "-fms-extensions".into(),
         ];
         for dir in self.include_directories() {
-            args.push("-imsvc".into());
+            args.push("-isystem".into());
             args.push(dir.into_os_string());
         }
         Ok(args)
