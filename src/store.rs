@@ -488,24 +488,60 @@ impl Store {
             return Ok(hash);
         }
         fs::create_dir_all(dest.parent().unwrap())?;
-        match fs::rename(path, &dest) {
-            Ok(()) => {}
-            Err(_) if dest.exists() => {
-                fs::remove_file(path).ok();
-            }
-            Err(e) => return Err(e).with_context(|| format!("cas insert {}", dest.display())),
-        }
+        publish_cas_file(path, &dest)
+            .with_context(|| format!("cas insert {}", dest.display()))?;
+        fs::remove_file(path).ok();
         Ok(hash)
     }
 
-    /// Insert in-memory bytes into the CAS (used for cached plan JSON).
+    /// Insert in-memory bytes into the CAS (used for cached plan JSON and
+    /// pipelined `.rmeta` artifacts).
     pub fn insert_bytes(&self, data: &[u8]) -> Result<String> {
         let hash = sha256_hex(data);
         let dest = self.cache_path(&hash);
         if !dest.exists() {
-            self.write_atomic(&dest, data)?;
+            fs::create_dir_all(dest.parent().unwrap())?;
+            let tmp = self.tmp_path("w");
+            let result = fs::write(&tmp, data).and_then(|()| publish_cas_file(&tmp, &dest));
+            match result {
+                Ok(_) => {
+                    fs::remove_file(&tmp).ok();
+                }
+                Err(error) => {
+                    let mut error = anyhow::Error::from(error)
+                        .context(format!("cas insert {}", dest.display()));
+                    if let Err(cleanup_error) = fs::remove_file(&tmp) {
+                        if cleanup_error.kind() != std::io::ErrorKind::NotFound {
+                            error = error.context(format!(
+                                "also failed to remove temporary file {}: {cleanup_error}",
+                                tmp.display()
+                            ));
+                        }
+                    }
+                    return Err(error);
+                }
+            }
         }
         Ok(hash)
+    }
+
+    /// Publish a verified remote blob into the CAS without replacing a valid
+    /// existing inode. Replaces an existing entry only when it fails validation.
+    pub(crate) fn publish_verified_blob(
+        &self,
+        temporary: &Path,
+        hash: &str,
+        existing_valid: impl FnOnce(&Path) -> bool,
+    ) -> Result<()> {
+        let dest = self.cache_path(hash);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        let published = publish_cas_file(temporary, &dest)
+            .context("publishing verified remote blob into CAS")?;
+        if !published && !existing_valid(&dest) {
+            publish_atomic_file(temporary, &dest)
+                .context("replacing invalid CAS blob with verified remote blob")?;
+        }
+        Ok(())
     }
 
     pub fn write_atomic(&self, dest: &Path, data: &[u8]) -> Result<()> {
@@ -672,7 +708,7 @@ impl Store {
             perms.set_mode(0o755);
             fs::set_permissions(&src, perms)?;
         }
-        match fs::hard_link(&src, &dest) {
+        match hard_link_cas(&src, &dest) {
             Ok(()) => {}
             Err(_) if dest.exists() => {}
             Err(e) => {
@@ -703,7 +739,7 @@ impl Store {
                 fs::set_permissions(&src, perms)?;
             }
         }
-        match fs::hard_link(&src, dest) {
+        match hard_link_cas(&src, dest) {
             Ok(()) => {}
             Err(_) if dest.exists() => {}
             Err(e) => {
@@ -942,7 +978,7 @@ impl Store {
                     let mut permissions = fs::metadata(&source)?.permissions();
                     permissions.set_readonly(true);
                     fs::set_permissions(&source, permissions)?;
-                    match fs::hard_link(&source, &destination) {
+                    match hard_link_cas(&source, &destination) {
                         Ok(()) => {}
                         Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
                             fs::copy(&source, &destination)?;
@@ -1132,6 +1168,49 @@ impl Store {
             }
         }
     }
+}
+
+/// Publish an immutable content-addressed blob without replacing an existing
+/// inode. On Linux, `rename(2)` over a live CAS entry drops the replaced
+/// inode's link count to zero; a concurrent `link(2)` that resolved the old
+/// dentry before the rename then fails with `ENOENT` in `vfs_link()`.
+fn publish_cas_file(temporary: &Path, destination: &Path) -> std::io::Result<bool> {
+    match fs::hard_link(temporary, destination) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Cleanup can remove the empty parent between its creation and publication.
+            let parent = destination.parent().ok_or(error)?;
+            fs::create_dir_all(parent)?;
+            match fs::hard_link(temporary, destination) {
+                Ok(()) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Hard-link a CAS blob, tolerating a transient Linux `vfs_link()` `ENOENT`
+/// if another process (such as an older Corgi binary or corrupt-blob repair)
+/// replaced `src`'s inode while `link(2)` was in flight.
+fn hard_link_cas(src: &Path, dest: &Path) -> std::io::Result<()> {
+    for attempt in 0..3 {
+        match fs::hard_link(src, dest) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && attempt < 2
+                    && src.exists() =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
 }
 
 fn publish_atomic_file(temporary: &Path, destination: &Path) -> std::io::Result<()> {
@@ -1328,6 +1407,48 @@ mod manifest_publication_tests {
             .unwrap()
             .next()
             .is_none());
+    }
+
+    #[test]
+    fn cas_publication_preserves_existing_inode_and_heals_corrupt_blob() {
+        use std::os::unix::fs::MetadataExt;
+
+        let fixture = TestStore::new();
+        let store = &fixture.store;
+        let payload = b"deterministic rmeta payload";
+
+        let hash = store.insert_bytes(payload).unwrap();
+        let cas_path = store.cache_path(&hash);
+        let original_inode = fs::metadata(&cas_path).unwrap().ino();
+
+        // A concurrent insert_hashed with identical content leaves the live inode intact.
+        let staged = store.tmp_path("dup-insert");
+        fs::write(&staged, payload).unwrap();
+        assert_eq!(store.insert_hashed(&staged, hash.clone()).unwrap(), hash);
+        assert!(!staged.exists());
+        assert_eq!(fs::metadata(&cas_path).unwrap().ino(), original_inode);
+
+        // A concurrent verified remote publish leaves a valid live inode intact.
+        let remote_tmp = store.tmp_path("dup-remote");
+        fs::write(&remote_tmp, payload).unwrap();
+        store
+            .publish_verified_blob(&remote_tmp, &hash, |existing| {
+                fs::read(existing).ok().as_deref() == Some(payload.as_slice())
+            })
+            .unwrap();
+        fs::remove_file(&remote_tmp).ok();
+        assert_eq!(fs::metadata(&cas_path).unwrap().ino(), original_inode);
+
+        // If an existing entry is corrupt, publish_verified_blob replaces it.
+        fs::write(&cas_path, b"corrupted").unwrap();
+        let repair_tmp = store.tmp_path("repair-remote");
+        fs::write(&repair_tmp, payload).unwrap();
+        store
+            .publish_verified_blob(&repair_tmp, &hash, |existing| {
+                fs::read(existing).ok().as_deref() == Some(payload.as_slice())
+            })
+            .unwrap();
+        assert_eq!(fs::read(&cas_path).unwrap(), payload);
     }
 
     #[test]

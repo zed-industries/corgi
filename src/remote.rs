@@ -364,9 +364,9 @@ impl Cache {
             "remote blob {hash} failed SHA-256 verification"
         );
         check_cancelled(cancel)?;
-        fs::create_dir_all(destination.parent().unwrap())?;
-        fs::rename(&temporary.0, destination)
-            .context("publishing verified remote blob into CAS")?;
+        store.publish_verified_blob(&temporary.0, hash, |existing| {
+            sha256_file_cancellable(existing, cancel).ok().as_deref() == Some(hash)
+        })?;
         Ok(())
     }
 
