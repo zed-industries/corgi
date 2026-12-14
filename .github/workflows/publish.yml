@@ -68,7 +68,7 @@ jobs:
       - name: Export macOS llvm-tools sha256 pin
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_REPO: ${{ github.repository }}
+          RELEASE_REPO: ConradIrwin/corgi
         run: |
           set -euo pipefail
           zig_version="$(sed -n 's/^pub const VERSION: &str = "\([^"]*\)";/\1/p' src/zig.rs | head -n1)"
