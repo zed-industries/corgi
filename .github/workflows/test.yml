@@ -31,7 +31,8 @@ jobs:
           CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
         run: python3 ci/configure-cache-credentials.py
       - name: Build Corgi
-        run: "$BOOTSTRAP_CORGI" build --locked --bin corgi
+        run: |
+          "$BOOTSTRAP_CORGI" build --locked --bin corgi
       - name: Run unit tests
         run: ./target/debug/corgi test --bin corgi
 
