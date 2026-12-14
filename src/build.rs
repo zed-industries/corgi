@@ -1643,10 +1643,24 @@ fn effective_profile_flags(
     flags
 }
 
+/// Returns whether a unit should run through `clippy-driver`.
+///
+/// Only workspace members are linted (never `build-std` or external path
+/// dependencies). When `--target` splits host and target platforms, host units
+/// such as build scripts and proc-macros compile with plain `rustc` so
+/// target-specific Clippy configs and flags do not reject host code.
+fn unit_runs_clippy(ctx: &Ctx, uidx: usize) -> bool {
+    let unit = &ctx.units[uidx];
+    let package = &ctx.meta.packages[unit.pkg];
+    ctx.clippy
+        && ctx.meta.workspace_members.contains(&package.id)
+        && !unit.is_std
+        && !(ctx.target.is_some() && unit.host)
+}
+
 fn compile_action_kind(ctx: &Ctx, uidx: usize) -> &'static str {
     let unit = &ctx.units[uidx];
-    let clippy = ctx.clippy && ctx.meta.packages[unit.pkg].source.is_none();
-    if clippy {
+    if unit_runs_clippy(ctx, uidx) {
         if is_checked(ctx, uidx) {
             "clippy"
         } else {
@@ -2179,7 +2193,8 @@ fn compute_action_plans(ctx: &Ctx) -> Result<Vec<ActionPlan>> {
                     ]);
                 }
             }
-            let lint_flags = if ctx.clippy && package.source.is_none() {
+            let runs_clippy = unit_runs_clippy(ctx, index);
+            let lint_flags = if runs_clippy {
                 ctx.lints[unit.pkg].with_clippy.clone()
             } else {
                 ctx.lints[unit.pkg].rustc_only.clone()
@@ -2230,13 +2245,13 @@ fn compute_action_plans(ctx: &Ctx) -> Result<Vec<ActionPlan>> {
                 environment,
                 rustflags,
                 lints: lint_flags,
-                clippy: (ctx.clippy && package.source.is_none()).then(|| ctx.clippy_id.clone()),
-                clippy_args: if ctx.clippy && package.source.is_none() {
+                clippy: runs_clippy.then(|| ctx.clippy_id.clone()),
+                clippy_args: if runs_clippy {
                     ctx.clippy_args.clone()
                 } else {
                     Vec::new()
                 },
-                cap_lints: package.source.is_some(),
+                cap_lints: package.source.is_some() || unit.is_std,
                 toolchain: is_linking(ctx, index).then(|| ctx.toolchain_identity.clone()),
                 debug_binary: None,
             }));

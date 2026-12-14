@@ -2963,6 +2963,63 @@ cp "$source" "$output"
 }
 
 #[test]
+fn clippy_cross_target_lints_target_without_linting_host_build_scripts() {
+    let directory = TestDirectory::new("clippy-cross-target");
+    let workspace = directory.path.join("workspace");
+    let policy = directory.path.join("policy");
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir_all(&policy).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname = \"clippy_cross_target_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::copy("rust-toolchain.toml", workspace.join("rust-toolchain.toml")).unwrap();
+    fs::write(
+        workspace.join("build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n",
+    )
+    .unwrap();
+    fs::write(workspace.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
+    fs::write(
+        policy.join("clippy.toml"),
+        "disallowed-macros = [\"std::println\"]\n",
+    )
+    .unwrap();
+    let store = shared_store(&directory);
+    let invoke = || {
+        let mut command = corgi_store_command(
+            &workspace,
+            "clippy",
+            [
+                "--target",
+                "wasm32-unknown-unknown",
+                "--",
+                "-Dclippy::disallowed_macros",
+            ],
+            &store,
+        );
+        command.env("CLIPPY_CONF_DIR", &policy);
+        command.output().unwrap()
+    };
+
+    assert_success(&invoke(), "cross-target clippy with host build script");
+
+    fs::write(
+        workspace.join("src/lib.rs"),
+        "pub fn bad() { println!(\"no stdout on wasm\"); }\n",
+    )
+    .unwrap();
+    let denied = invoke();
+    assert_failure(&denied, "cross-target clippy on disallowed target macro");
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("disallowed_macros"),
+        "{}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+}
+
+#[test]
 fn clippy_keys_delimited_arguments_without_poisoning_plain_runs() {
     let fixture = fixture_path("clippy-package-directory");
     run_corgi(&fixture, "clippy", ["-p", "app"]);
