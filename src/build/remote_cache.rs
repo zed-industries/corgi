@@ -4,15 +4,17 @@
 //! none of its dependency artifacts or read-set manifests were downloaded.
 use super::*;
 use std::fs::OpenOptions;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::AtomicU64;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Record {
-    remote_key: String,
-    action_key: String,
-    spec: ActionSpec,
-    result: ActionResult,
+    pub(super) remote_key: String,
+    pub(super) action_key: String,
+    pub(super) spec: ActionSpec,
+    pub(super) result: ActionResult,
     pub(super) blobs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) dep_remote_keys: Vec<(String, String)>,
 }
 
 fn blobs(result: &ActionResult) -> Vec<String> {
@@ -34,12 +36,51 @@ fn is_hash(value: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-fn make_record(ctx: &Ctx, index: usize, action: &ResolvedAction, result: ActionResult) -> Record {
+fn make_record(
+    ctx: &Ctx,
+    index: usize,
+    results: &[OnceLock<UnitResult>],
+    action: &ResolvedAction,
+    result: ActionResult,
+) -> Record {
+    let mut dep_remote_keys = Vec::new();
+    if !ctx.remote_keys.is_empty() {
+        for digest in &result.dep_digests {
+            let mut matched = ctx.units[index].deps.iter().filter(|dep| {
+                dep.role.report_name() == digest.role
+                    && dep.role.extern_name() == digest.extern_name.as_deref()
+            });
+            let dep = matched
+                .clone()
+                .find(|dep| {
+                    results[dep.unit]
+                        .get()
+                        .is_some_and(|r| r.action.key == digest.producer_key)
+                })
+                .or_else(|| {
+                    let first = matched.next();
+                    if matched.next().is_none() {
+                        first
+                    } else {
+                        None
+                    }
+                });
+            if let Some(dep) = dep {
+                dep_remote_keys.push((
+                    ctx.remote_keys[dep.unit].clone(),
+                    digest.artifact_hash.clone(),
+                ));
+            }
+        }
+        dep_remote_keys.sort();
+        dep_remote_keys.dedup();
+    }
     Record {
         remote_key: ctx.remote_keys[index].clone(),
         action_key: action.key.clone(),
         spec: action.spec.clone(),
         blobs: blobs(&result),
+        dep_remote_keys,
         result,
     }
 }
@@ -176,7 +217,8 @@ fn remember(ctx: &Ctx, index: usize, record: &Record) -> Result<()> {
         .write_atomic(&alias_path(ctx, index), &serde_json::to_vec(record)?)
 }
 
-pub(super) fn lookup_local(ctx: &Ctx, index: usize) -> Result<Option<UnitResult>> {
+pub(super) fn load_local_candidate(ctx: &Ctx, index: usize) -> Result<Option<(UnitResult, bool)>> {
+    let started = Instant::now();
     if ctx.remote_keys.is_empty() || !ctx.action_plans[index].cache_policy.reads() {
         return Ok(None);
     }
@@ -189,8 +231,37 @@ pub(super) fn lookup_local(ctx: &Ctx, index: usize) -> Result<Option<UnitResult>
     if validate(ctx, index, &record).is_err() {
         return Ok(None);
     }
+    if !record
+        .blobs
+        .iter()
+        .all(|hash| ctx.store.cache_path(hash).is_file())
+    {
+        return Ok(None);
+    }
     let action = resolve_action(record.spec, KeyResolution::VerifiedManifest)?;
-    lookup_cached_unit(ctx, index, action, "imported")
+    let compile = !matches!(ctx.units[index].kind, Kind::Bsr | Kind::TestRun);
+    let phases = Phases {
+        cache_ns: started.elapsed().as_nanos() as u64,
+        ..Phases::default()
+    };
+    let unit_result = if !compile {
+        UnitResult {
+            action,
+            cached: true,
+            res: record.result,
+            main: None,
+            phases,
+        }
+    } else {
+        finish_compile(
+            &ctx.action_plans[index],
+            action,
+            true,
+            record.result,
+            phases,
+        )?
+    };
+    Ok(Some((unit_result, compile)))
 }
 
 pub(super) fn decode_record(
@@ -224,10 +295,39 @@ pub(super) fn verify_downloaded(ctx: &Ctx, record: &Record) -> Result<()> {
 }
 
 pub(super) fn install(ctx: &Ctx, index: usize, record: Record) -> Result<UnitResult> {
+    let started = Instant::now();
     remember(ctx, index, &record)?;
+    anyhow::ensure!(
+        record
+            .blobs
+            .iter()
+            .all(|hash| ctx.store.cache_path(hash).is_file()),
+        "complete remote result missing local blobs"
+    );
     let action = resolve_action(record.spec, KeyResolution::VerifiedManifest)?;
-    lookup_cached_unit(ctx, index, action, "remote")?
-        .context("complete remote result could not be installed")
+    let compile = !matches!(ctx.units[index].kind, Kind::Bsr | Kind::TestRun);
+    let phases = Phases {
+        cache_ns: started.elapsed().as_nanos() as u64,
+        ..Phases::default()
+    };
+    let unit_result = if !compile {
+        UnitResult {
+            action,
+            cached: true,
+            res: record.result,
+            main: None,
+            phases,
+        }
+    } else {
+        finish_compile(
+            &ctx.action_plans[index],
+            action,
+            true,
+            record.result,
+            phases,
+        )?
+    };
+    materialize_cached_unit(ctx, index, unit_result, compile, "remote")
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -257,6 +357,13 @@ fn validate_record_structure(record: &Record) -> Result<()> {
     anyhow::ensure!(
         record.blobs.iter().all(|hash| is_hash(hash)),
         "invalid blob hash"
+    );
+    anyhow::ensure!(
+        record
+            .dep_remote_keys
+            .iter()
+            .all(|(key, hash)| is_hash(key) && is_hash(hash)),
+        "invalid dependency remote key digest"
     );
     let mut names = HashSet::new();
     for output in &record.result.outputs {
@@ -342,7 +449,7 @@ pub(super) fn prepare_publication(
                 return Ok(PreparedPublication::SkippedExecutable);
             }
         }
-        let record = make_record(ctx, index, &result.action, result.res.clone());
+        let record = make_record(ctx, index, results, &result.action, result.res.clone());
         validate(ctx, index, &record)?;
         Ok(PreparedPublication::Publish(Box::new(PublishEntry {
             label: label.clone(),
@@ -352,7 +459,40 @@ pub(super) fn prepare_publication(
     prepared.with_context(|| format!("cache publication preparation failed for {label}"))
 }
 
-pub(super) fn publish_entry(
+fn record_artifact_matches(existing: &Record, expected_hash: &str) -> bool {
+    existing
+        .result
+        .outputs
+        .iter()
+        .any(|o| o.hash == expected_hash)
+        || existing
+            .result
+            .out_dir
+            .as_ref()
+            .is_some_and(|archive| archive.hash == expected_hash)
+}
+
+fn records_compatible(ours: &Record, existing: &Record) -> bool {
+    let mut ours_outputs: Vec<(&str, &str)> = ours
+        .result
+        .outputs
+        .iter()
+        .map(|o| (o.name.as_str(), o.hash.as_str()))
+        .collect();
+    let mut existing_outputs: Vec<(&str, &str)> = existing
+        .result
+        .outputs
+        .iter()
+        .map(|o| (o.name.as_str(), o.hash.as_str()))
+        .collect();
+    ours_outputs.sort_unstable();
+    existing_outputs.sort_unstable();
+    ours_outputs == existing_outputs
+        && ours.result.out_dir.as_ref().map(|a| a.hash.as_str())
+            == existing.result.out_dir.as_ref().map(|a| a.hash.as_str())
+}
+
+fn upload_entry_blobs(
     cache: &crate::remote::Cache,
     store: &Store,
     entry: &PublishEntry,
@@ -377,11 +517,248 @@ pub(super) fn publish_entry(
             .zip(&paths)
             .map(|(hash, path)| crate::remote::BlobRef { hash, path })
             .collect::<Vec<_>>();
-        let record_bytes = serde_json::to_vec(&entry.record)?;
-        cache.publish(&entry.record.remote_key, &record_bytes, &refs, cancel)?;
+        cache.upload_blobs(&refs, cancel)?;
         Ok(())
     })();
+    publication.with_context(|| format!("cache blob upload failed for {}", entry.label))
+}
+
+pub(super) fn publish_entry(
+    cache: &crate::remote::Cache,
+    store: &Store,
+    entry: &PublishEntry,
+    cancel: &AtomicBool,
+) -> Result<crate::remote::PublishOutcome> {
+    let publication = (|| -> Result<crate::remote::PublishOutcome> {
+        validate_record_structure(&entry.record)?;
+        let paths = entry
+            .record
+            .blobs
+            .iter()
+            .map(|hash| store.cache_path(hash))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            paths.iter().all(|path| path.is_file()),
+            "local artifact blobs missing"
+        );
+        let refs = entry
+            .record
+            .blobs
+            .iter()
+            .zip(&paths)
+            .map(|(hash, path)| crate::remote::BlobRef { hash, path })
+            .collect::<Vec<_>>();
+        let record_bytes = serde_json::to_vec(&entry.record)?;
+        cache.publish(&entry.record.remote_key, &record_bytes, &refs, cancel)
+    })();
     publication.with_context(|| format!("cache publication failed for {}", entry.label))
+}
+
+/// Publish action records in dependency order, confirming that every producer
+/// (both within this batch and externally cached in R2) agrees with what its
+/// consumers were compiled against. If a producer already exists in R2 with a
+/// different artifact variant, suppress publishing its dependent closure so
+/// R2 never accumulates an incompatible pair.
+fn publish_entries_in_dependency_order(
+    cache: &crate::remote::Cache,
+    store: &Store,
+    entries: &[PublishEntry],
+    initial_conflicts: HashSet<String>,
+    cancel: &AtomicBool,
+) -> (usize, Vec<String>) {
+    if entries.is_empty() {
+        return (0, Vec::new());
+    }
+    let key_to_idx: HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| (entry.record.remote_key.as_str(), idx))
+        .collect();
+    let n = entries.len();
+    let mut indeg = vec![0usize; n];
+    let mut rdeps: Vec<Vec<usize>> = vec![vec![]; n];
+    let mut external_deps: Vec<Vec<(String, String)>> = vec![vec![]; n];
+    for (idx, entry) in entries.iter().enumerate() {
+        let mut seen_in_batch = HashSet::new();
+        for (dep_key, expected_hash) in &entry.record.dep_remote_keys {
+            if let Some(&producer_idx) = key_to_idx.get(dep_key.as_str()) {
+                if producer_idx != idx && seen_in_batch.insert(producer_idx) {
+                    rdeps[producer_idx].push(idx);
+                    indeg[idx] += 1;
+                }
+            } else {
+                external_deps[idx].push((dep_key.clone(), expected_hash.clone()));
+            }
+        }
+    }
+
+    struct OrderState {
+        ready: VecDeque<usize>,
+        indeg: Vec<usize>,
+        in_flight: usize,
+        conflicted: HashSet<String>,
+        uploaded_count: usize,
+        errors: Vec<String>,
+    }
+
+    let mut ready = VecDeque::new();
+    for (idx, &degree) in indeg.iter().enumerate() {
+        if degree == 0 {
+            ready.push_back(idx);
+        }
+    }
+    let state = Mutex::new(OrderState {
+        ready,
+        indeg,
+        in_flight: 0,
+        conflicted: initial_conflicts,
+        uploaded_count: 0,
+        errors: Vec::new(),
+    });
+    let cv = Condvar::new();
+    let external_cache: Mutex<HashMap<String, Option<Record>>> = Mutex::new(HashMap::new());
+    let workers = crate::remote::PUT_CONCURRENCY.min(n);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let state = &state;
+            let cv = &cv;
+            let external_cache = &external_cache;
+            let rdeps = &rdeps;
+            let external_deps = &external_deps;
+            scope.spawn(move || loop {
+                let idx = {
+                    let mut guard = state.lock().unwrap();
+                    loop {
+                        if let Some(i) = guard.ready.pop_front() {
+                            guard.in_flight += 1;
+                            break i;
+                        }
+                        if guard.in_flight == 0 {
+                            return;
+                        }
+                        guard = cv.wait(guard).unwrap();
+                    }
+                };
+                let entry = &entries[idx];
+                let mut skip_due_to_conflict = {
+                    let guard = state.lock().unwrap();
+                    guard.conflicted.contains(&entry.record.remote_key)
+                        || entry
+                            .record
+                            .dep_remote_keys
+                            .iter()
+                            .any(|(dep_key, _)| guard.conflicted.contains(dep_key))
+                };
+
+                if !skip_due_to_conflict && !external_deps[idx].is_empty() {
+                    for (ext_key, expected_hash) in &external_deps[idx] {
+                        let cached_record = {
+                            external_cache.lock().unwrap().get(ext_key).cloned()
+                        };
+                        let inspected = match cached_record {
+                            Some(record) => Ok(record),
+                            None => match cache.inspect_record(ext_key, cancel) {
+                                Ok(Some(bytes)) => {
+                                    let parsed = serde_json::from_slice::<Record>(&bytes).ok();
+                                    external_cache
+                                        .lock()
+                                        .unwrap()
+                                        .insert(ext_key.clone(), parsed.clone());
+                                    Ok(parsed)
+                                }
+                                Ok(None) => {
+                                    external_cache
+                                        .lock()
+                                        .unwrap()
+                                        .insert(ext_key.clone(), None);
+                                    Ok(None)
+                                }
+                                Err(error) => Err(error),
+                            },
+                        };
+                        match inspected {
+                            Ok(Some(existing)) => {
+                                if !record_artifact_matches(&existing, expected_hash) {
+                                    eprintln!(
+                                        "corgi warning: skipping cache publication of {} (remote dependency {} holds a different artifact variant)",
+                                        entry.label,
+                                        &ext_key[..12.min(ext_key.len())]
+                                    );
+                                    state.lock().unwrap().conflicted.insert(ext_key.clone());
+                                    skip_due_to_conflict = true;
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                let mut guard = state.lock().unwrap();
+                                guard.errors.push(format!(
+                                    "inspecting remote dependency for {}: {error:#}",
+                                    entry.label
+                                ));
+                                skip_due_to_conflict = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let mut mark_conflicted = skip_due_to_conflict;
+                let mut error_msg = None;
+                let mut counted = false;
+
+                if !skip_due_to_conflict {
+                    match publish_entry(cache, store, entry, cancel) {
+                        Ok(crate::remote::PublishOutcome::Published) => {
+                            counted = true;
+                        }
+                        Ok(crate::remote::PublishOutcome::AlreadyExists(existing_bytes)) => {
+                            match serde_json::from_slice::<Record>(&existing_bytes) {
+                                Ok(existing) if records_compatible(&entry.record, &existing) => {
+                                    counted = true;
+                                }
+                                _ => {
+                                    eprintln!(
+                                        "corgi warning: skipping dependents of {} (remote cache holds a different artifact variant)",
+                                        entry.label
+                                    );
+                                    mark_conflicted = true;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            error_msg = Some(format!("{error:#}"));
+                            mark_conflicted = true;
+                        }
+                    }
+                }
+
+                let mut guard = state.lock().unwrap();
+                guard.in_flight -= 1;
+                if counted {
+                    guard.uploaded_count += 1;
+                }
+                if let Some(error) = error_msg {
+                    guard.errors.push(error);
+                }
+                if mark_conflicted {
+                    guard.conflicted.insert(entry.record.remote_key.clone());
+                }
+                for &dependent in &rdeps[idx] {
+                    guard.indeg[dependent] -= 1;
+                    if guard.indeg[dependent] == 0 {
+                        guard.ready.push_back(dependent);
+                    }
+                }
+                drop(guard);
+                cv.notify_all();
+            });
+        }
+    });
+
+    let guard = state.into_inner().unwrap();
+    (guard.uploaded_count, guard.errors)
 }
 
 pub(super) fn write_publish_manifest(
@@ -457,7 +834,6 @@ struct PublishSlot {
 struct PublishQueue {
     slots: Vec<PublishSlot>,
     next_index: usize,
-    uploaded_count: usize,
     skipped_executables: usize,
     errors: Vec<String>,
     closed: bool,
@@ -547,11 +923,10 @@ pub(super) fn run_with_publisher(
                             continue;
                         }
                     };
-                    match publish_entry(cache, &ctx.store, &entry, cancel) {
+                    match upload_entry_blobs(cache, &ctx.store, &entry, cancel) {
                         Ok(()) => {
-                            let mut guard = queue.lock().unwrap();
-                            guard.slots[slot_idx].state = SlotState::Done;
-                            guard.uploaded_count += 1;
+                            queue.lock().unwrap().slots[slot_idx].state =
+                                SlotState::Prepared(entry);
                         }
                         Err(error) if crate::remote::is_cancelled(&error) => {
                             queue.lock().unwrap().slots[slot_idx].state =
@@ -592,7 +967,7 @@ pub(super) fn run_with_publisher(
             start_ns
         });
         let build_result = run(track.then_some(&enqueue));
-        if pending_uploads.is_some() {
+        if build_result.is_err() || pending_uploads.is_some() {
             cancel.store(true, Ordering::Relaxed);
         }
         {
@@ -603,49 +978,58 @@ pub(super) fn run_with_publisher(
             worker.join().unwrap();
         }
         let mut guard = queue.lock().unwrap();
-        let count = guard.uploaded_count;
         let mut skipped_executables = guard.skipped_executables;
         let mut errors = std::mem::take(&mut guard.errors);
-        if let Some(pending_path) = pending_uploads {
-            let slots = std::mem::take(&mut guard.slots);
-            drop(guard);
-            let mut deferred = Vec::new();
-            for slot in slots {
-                match slot.state {
-                    SlotState::Done => {}
-                    SlotState::Prepared(entry) => deferred.push(*entry),
-                    SlotState::Pending => match prepare_publication(ctx, results, slot.unit) {
-                        Ok(PreparedPublication::Publish(entry)) => deferred.push(*entry),
-                        Ok(PreparedPublication::Skipped) => {}
-                        Ok(PreparedPublication::SkippedExecutable) => skipped_executables += 1,
-                        Err(error) => errors.push(format!("{error:#}")),
-                    },
-                }
-            }
-            let deferred_count = deferred.len();
-            let manifest_result = write_publish_manifest(pending_path, &ctx.store, deferred);
+        let slots = std::mem::take(&mut guard.slots);
+        drop(guard);
+
+        // Never publish discoverable action records or deferred upload
+        // manifests from a failed build, export, or test run.
+        if build_result.is_err() {
             if let Some(start) = publication_start {
                 finish_report_stage(recorder, "publish", start);
             }
             for error in &errors {
                 eprintln!("corgi warning: {error}");
             }
-            if let Err(manifest_error) = manifest_result {
-                return Err(match build_result {
-                    Ok(()) => manifest_error,
-                    Err(build_error) => build_error.context(format!("{manifest_error:#}")),
-                });
+            return build_result;
+        }
+
+        let mut prepared_entries = Vec::new();
+        for slot in slots {
+            match slot.state {
+                SlotState::Done => {}
+                SlotState::Prepared(entry) => prepared_entries.push(*entry),
+                SlotState::Pending => match prepare_publication(ctx, results, slot.unit) {
+                    Ok(PreparedPublication::Publish(entry)) => prepared_entries.push(*entry),
+                    Ok(PreparedPublication::Skipped) => {}
+                    Ok(PreparedPublication::SkippedExecutable) => skipped_executables += 1,
+                    Err(error) => errors.push(format!("{error:#}")),
+                },
             }
+        }
+
+        if let Some(pending_path) = pending_uploads {
+            let deferred_count = prepared_entries.len();
+            let manifest_result =
+                write_publish_manifest(pending_path, &ctx.store, prepared_entries);
+            if let Some(start) = publication_start {
+                finish_report_stage(recorder, "publish", start);
+            }
+            for error in &errors {
+                eprintln!("corgi warning: {error}");
+            }
+            manifest_result?;
             let skip_note = format_skip_note(skipped_executables);
             if upload_cache {
                 if deferred_count > 0 {
                     status!(
                         "Uploaded",
-                        "{count} cache results ({deferred_count} pending in `{}`){skip_note}",
+                        "0 cache results ({deferred_count} pending in `{}`){skip_note}",
                         pending_path.display()
                     );
                 } else {
-                    status!("Uploaded", "{count} cache results{skip_note}");
+                    status!("Uploaded", "0 cache results{skip_note}");
                 }
             } else {
                 status!(
@@ -654,9 +1038,23 @@ pub(super) fn run_with_publisher(
                     pending_path.display()
                 );
             }
-            return build_result;
+            return Ok(());
         }
-        drop(guard);
+
+        let mut count = 0;
+        if upload_cache && !prepared_entries.is_empty() {
+            let cache = ctx.remote.as_ref().expect("validated remote cache");
+            let publish_cancel = AtomicBool::new(false);
+            let (published, publish_errors) = publish_entries_in_dependency_order(
+                cache,
+                &ctx.store,
+                &prepared_entries,
+                HashSet::new(),
+                &publish_cancel,
+            );
+            count = published;
+            errors.extend(publish_errors);
+        }
         if let Some(start) = publication_start {
             finish_report_stage(recorder, "publish", start);
             status!(
@@ -666,13 +1064,9 @@ pub(super) fn run_with_publisher(
             );
         }
         if !errors.is_empty() {
-            let error = anyhow::anyhow!(errors.join("\n"));
-            return Err(match build_result {
-                Ok(()) => error,
-                Err(build_error) => build_error.context(format!("{error:#}")),
-            });
+            anyhow::bail!("{}", errors.join("\n"));
         }
-        build_result
+        Ok(())
     })
 }
 
@@ -692,8 +1086,9 @@ pub(super) fn publish_manifest_files(
     config: crate::remote::Config,
     manifest_paths: &[PathBuf],
 ) -> Result<usize> {
-    let mut seen_keys = HashSet::new();
-    let mut entries = Vec::new();
+    let mut seen_by_key: HashMap<String, usize> = HashMap::new();
+    let mut initial_conflicts: HashSet<String> = HashSet::new();
+    let mut entries: Vec<PublishEntry> = Vec::new();
     for manifest_path in manifest_paths {
         let bytes = fs::read(manifest_path)
             .with_context(|| format!("reading pending uploads {}", manifest_path.display()))?;
@@ -719,9 +1114,6 @@ pub(super) fn publish_manifest_files(
                     manifest_path.display()
                 )
             })?;
-            if !seen_keys.insert(entry.record.remote_key.clone()) {
-                continue;
-            }
             if !verify_record_matches_store(store, &entry.record)? {
                 eprintln!(
                     "corgi warning: skipping invalidated cache entry {}",
@@ -729,6 +1121,17 @@ pub(super) fn publish_manifest_files(
                 );
                 continue;
             }
+            if let Some(&existing_idx) = seen_by_key.get(&entry.record.remote_key) {
+                if !records_compatible(&entries[existing_idx].record, &entry.record) {
+                    eprintln!(
+                        "corgi warning: skipping conflicting pending-uploads entry {}",
+                        entry.label
+                    );
+                    initial_conflicts.insert(entry.record.remote_key.clone());
+                }
+                continue;
+            }
+            seen_by_key.insert(entry.record.remote_key.clone(), entries.len());
             entries.push(entry);
         }
     }
@@ -738,40 +1141,8 @@ pub(super) fn publish_manifest_files(
     let cache = crate::remote::Cache::new(config)?;
     cache.validate_write_config()?;
     let cancel = AtomicBool::new(false);
-    let next = AtomicUsize::new(0);
-    let workers = crate::remote::PUT_CONCURRENCY.min(entries.len());
-    let (count, errors) = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            let cache = &cache;
-            let entries = &entries;
-            let next = &next;
-            let cancel = &cancel;
-            handles.push(scope.spawn(move || {
-                let mut published = 0usize;
-                let mut errors = Vec::new();
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(entry) = entries.get(index) else {
-                        break;
-                    };
-                    match publish_entry(cache, store, entry, cancel) {
-                        Ok(()) => published += 1,
-                        Err(error) => errors.push(format!("{error:#}")),
-                    }
-                }
-                (published, errors)
-            }));
-        }
-        let mut total = 0usize;
-        let mut all_errors = Vec::new();
-        for handle in handles {
-            let (published, errors) = handle.join().unwrap();
-            total += published;
-            all_errors.extend(errors);
-        }
-        (total, all_errors)
-    });
+    let (count, errors) =
+        publish_entries_in_dependency_order(&cache, store, &entries, initial_conflicts, &cancel);
     if !errors.is_empty() {
         anyhow::bail!("{}", errors.join("\n"));
     }

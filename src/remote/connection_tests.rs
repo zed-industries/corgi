@@ -51,7 +51,7 @@ fn signed_requests_reuse_the_same_connection() {
         secret: "fixture-secret".into(),
     };
     let output = Temporary::new(&std::env::temp_dir()).unwrap();
-    let url = format!("{url}/corgi/v3/actions/{}.json", "a".repeat(64));
+    let url = format!("{url}/corgi/v4/actions/{}.json", "a".repeat(64));
     for _ in 0..2 {
         assert_eq!(
             cache
@@ -131,14 +131,14 @@ fn cancellation_interrupts_an_unresponsive_publish_put() {
     let (started, waiting) = mpsc::channel();
     let stop = Arc::clone(&server_stop);
     let server = thread::spawn(move || {
-        // First request is `GET /bucket/corgi/v3/actions/...`: answer 404 so
+        // First request is `GET /bucket/corgi/v4/actions/...`: answer 404 so
         // the publisher advances to the `PUT` upload, then hold the PUT socket
         // open independently of `cancel`.
         let (mut stream, _) = listener.accept().unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        assert!(line.starts_with("GET /bucket/corgi/v3/actions/"), "{line}");
+        assert!(line.starts_with("GET /bucket/corgi/v4/actions/"), "{line}");
         loop {
             line.clear();
             reader.read_line(&mut line).unwrap();
@@ -158,7 +158,7 @@ fn cancellation_interrupts_an_unresponsive_publish_put() {
         let mut put_line = String::new();
         reader.read_line(&mut put_line).unwrap();
         assert!(
-            put_line.starts_with("PUT /bucket/corgi/v3/actions/"),
+            put_line.starts_with("PUT /bucket/corgi/v4/actions/"),
             "{put_line}"
         );
         started.send(()).unwrap();
@@ -469,7 +469,7 @@ fn respond(
 ) -> std::io::Result<()> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    if !line.starts_with("GET /bucket/corgi/v3/actions/") {
+    if !line.starts_with("GET /bucket/corgi/v4/actions/") {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     let mut authorized = false;

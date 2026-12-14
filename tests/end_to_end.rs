@@ -2633,6 +2633,127 @@ fn clean_pool_retires_metadata_with_its_library_without_removing_shared_metadata
 }
 
 #[test]
+fn pool_isolation_ignores_orphan_rmeta_in_pool_meta_and_legacy_pool() {
+    let directory = TestDirectory::new("pool-isolation-rmeta");
+    let workspace = directory.path.join("workspace");
+    let store = directory.path.join("store");
+    fs::create_dir_all(workspace.join("leaf/src")).unwrap();
+    fs::create_dir_all(workspace.join("middle/src")).unwrap();
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [dependencies]\nmiddle = { path = \"middle\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("middle/Cargo.toml"),
+        "[package]\nname = \"middle\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [dependencies]\nleaf = { path = \"../leaf\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("leaf/Cargo.toml"),
+        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("leaf/src/lib.rs"),
+        "pub fn value() -> u32 { 7 }\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("middle/src/lib.rs"),
+        "pub fn value() -> u32 { leaf::value() * 6 }\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("src/main.rs"),
+        "fn main() { println!(\"{}\", middle::value()); }\n",
+    )
+    .unwrap();
+
+    // Populate pool-meta/ via `corgi check`.
+    let check_output = corgi_command()
+        .args(["check", "--dir"])
+        .arg(&workspace)
+        .env("CORGI_STORE", &store)
+        .output()
+        .expect("failed to invoke corgi check");
+    assert_success(&check_output, "corgi check");
+
+    // Duplicate the leaf .rmeta under a lexicographically later action-key
+    // suffix in both pool-meta/ and legacy pool/ to simulate an orphan from a
+    // cancelled compile or a pre-upgrade store.
+    let pool_meta = store.join("pool-meta");
+    let legacy_pool = store.join("pool");
+    fs::create_dir_all(&legacy_pool).unwrap();
+    let leaf_rmeta = fs::read_dir(&pool_meta)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("libleaf-") && name.ends_with(".rmeta"))
+        })
+        .expect("expected libleaf .rmeta in pool-meta/");
+    let name = leaf_rmeta.file_name().unwrap().to_str().unwrap();
+    let prefix = name.rsplit_once('-').unwrap().0;
+    let orphan_name = format!("{prefix}-ffffffffffffffff.rmeta");
+    fs::copy(&leaf_rmeta, pool_meta.join(&orphan_name)).unwrap();
+    fs::copy(&leaf_rmeta, legacy_pool.join(&orphan_name)).unwrap();
+
+    // Linking build must ignore both orphans and succeed without E0463/rlib errors.
+    let build_output = corgi_command()
+        .args(["build", "--dir"])
+        .arg(&workspace)
+        .env("CORGI_STORE", &store)
+        .output()
+        .expect("failed to invoke corgi build");
+    assert_success(&build_output, "corgi build with orphan rmetas");
+    let run_output = Command::new(workspace.join("target/debug").join(executable_name("app")))
+        .output()
+        .expect("failed to run built binary");
+    assert_success(&run_output, "run app");
+    assert_eq!(String::from_utf8_lossy(&run_output.stdout), "42\n");
+
+    // Verify pool-link/ contains no .rmeta files at all.
+    let link_rmetas: Vec<_> = fs::read_dir(store.join("pool-link"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rmeta"))
+        .collect();
+    assert!(
+        link_rmetas.is_empty(),
+        "pool-link/ must never contain .rmeta files: {link_rmetas:?}"
+    );
+
+    // Also verify CORGI_INCR_INFO produces a distinct action key from normal builds.
+    let normal_report = report_for_workspace(&store, &workspace);
+    let normal_leaf_key = report_unit(&normal_report, "leaf", "compile")["key"]["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let incr_info_output = corgi_command()
+        .args(["build", "--dir"])
+        .arg(&workspace)
+        .env("CORGI_STORE", &store)
+        .env("CORGI_INCR_INFO", "1")
+        .output()
+        .expect("failed to invoke corgi build with CORGI_INCR_INFO");
+    assert_success(&incr_info_output, "corgi build with CORGI_INCR_INFO");
+    let incr_info_report = report_for_workspace(&store, &workspace);
+    let incr_info_leaf_key = report_unit(&incr_info_report, "leaf", "compile")["key"]["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        normal_leaf_key, incr_info_leaf_key,
+        "CORGI_INCR_INFO must participate in the compile action key"
+    );
+}
+
+#[test]
 fn clean_pool_preserves_the_library_when_paired_metadata_cannot_be_removed() {
     let directory = TestDirectory::new("clean-pool-metadata-error");
     let store = directory.path.join("store");

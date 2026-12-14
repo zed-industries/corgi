@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 /// Cache compatibility version, including the Corgi executable copied into tool wrappers.
 /// Bump when build or wrapper behavior changes invalidate cached outputs; executable
 /// bytes and installation paths deliberately do not participate in cache identity.
-const TOOL_VERSION: &str = "corgi/0.31";
+const TOOL_VERSION: &str = "corgi/0.32";
 static NEXT_PIN_WRITE: AtomicU64 = AtomicU64::new(0);
 
 macro_rules! status {
@@ -197,6 +197,15 @@ struct OutDirArchive {
     size: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct DepDigest {
+    role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extern_name: Option<String>,
+    producer_key: String,
+    artifact_hash: String,
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct ActionResult {
     #[serde(default)]
@@ -209,6 +218,8 @@ struct ActionResult {
     out_dir: Option<OutDirArchive>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     test_result: Option<TestResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dep_digests: Vec<DepDigest>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -239,6 +250,8 @@ struct MetaOut {
     action: Arc<ResolvedAction>,
     /// Pool-addressed (key-spliced) file name of the rmeta.
     file: String,
+    /// SHA-256 CAS blob hash of the exact rmeta materialized into `pool-meta/`.
+    hash: String,
 }
 
 /// The crate type a unit compiles as (mirrors the logic in `compile`).
@@ -570,7 +583,8 @@ pub struct Ctx {
     cfg_env: Vec<(String, String)>,
     meta: Metadata,
     units: Vec<Unit>,
-    pool: PathBuf,
+    pool_link: PathBuf,
+    pool_meta: PathBuf,
     cargo: String,
     cargo_home: String,
     base_env: Vec<(String, String)>,
@@ -1742,6 +1756,8 @@ struct CompileActionSpec {
     // can compile the same unit identically.
     profile: Vec<String>,
     incremental: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    incr_info: bool,
     compiler_identity: String,
     environment: Vec<(String, String)>,
     rustflags: Vec<String>,
@@ -2241,6 +2257,7 @@ fn compute_action_plans(ctx: &Ctx) -> Result<Vec<ActionPlan>> {
                 dependencies,
                 profile: ctx.profile_flags[index].clone(),
                 incremental: ctx.incremental[index],
+                incr_info: ctx.incremental[index] && std::env::var_os("CORGI_INCR_INFO").is_some(),
                 compiler_identity: ctx.idents[index].clone(),
                 environment,
                 rustflags,
@@ -4405,7 +4422,7 @@ fn clean_trim(store: &Store, older_than: Option<std::time::Duration>) -> Result<
             }
         }
     }
-    for namespace in ["corgi/v2", crate::remote::NAMESPACE] {
+    for namespace in ["corgi/v2", "corgi/v3", crate::remote::NAMESPACE] {
         for bucket in read_dir_paths(&store.root.join("remote-published"))? {
             for marker in read_dir_paths(&bucket.join(namespace))? {
                 if fs::metadata(&marker)
@@ -4459,6 +4476,13 @@ fn clean_trim(store: &Store, older_than: Option<std::time::Duration>) -> Result<
         }
         if fs::remove_file(&f).is_ok() {
             files += 1;
+        }
+    }
+    for dir_name in ["pool-link", "pool-meta"] {
+        for f in read_dir_paths(&store.root.join(dir_name))? {
+            if stale_artifact(&f) && fs::remove_file(&f).is_ok() {
+                files += 1;
+            }
         }
     }
     // outdirs/: entries judged by their sentinel; sentinel-less dirs are
@@ -7062,7 +7086,8 @@ fn build_inner(
         );
     }
 
-    let pool = store.root.join("pool");
+    let pool_link = store.root.join("pool-link");
+    let pool_meta = store.root.join("pool-meta");
     let file_names_memo = Mutex::new(HashMap::new());
     let workspace_root = meta.workspace_root.clone();
     let report_unit_keys = report_unit_keys(&meta, &units, &logical_pkg_ids);
@@ -7083,7 +7108,8 @@ fn build_inner(
         meta,
         cancelled_actions: units.iter().map(|_| AtomicBool::new(false)).collect(),
         units,
-        pool,
+        pool_link,
+        pool_meta,
         cargo,
         cargo_home,
         base_env,
@@ -8238,12 +8264,19 @@ impl Ctx {
     }
 
     /// Loose debug objects are exported with their binary, never into the
-    /// dependency pool that rustc scans for linkable libraries.
+    /// dependency pools that rustc scans. Metadata (.rmeta) files go exclusively
+    /// into `pool-meta/` so linking compiles scanning `pool-link/` can never be
+    /// shadowed by a metadata-only candidate.
     fn materialize_action(&self, index: usize, action_key: &str, res: &ActionResult) -> Result<()> {
         for o in &res.outputs {
             if !is_debug_object(&o.name) {
                 let pool_name = Store::pool_file_name(&o.name, action_key);
-                self.store.materialize_pool(&o.hash, &pool_name, o.exe)?;
+                if o.name.ends_with(".rmeta") {
+                    self.store.materialize_pool_meta(&o.hash, &pool_name)?;
+                } else {
+                    self.store
+                        .materialize_pool_link(&o.hash, &pool_name, o.exe)?;
+                }
             }
         }
         // Build scripts and host libraries have no final root-export step.
@@ -8341,7 +8374,10 @@ impl Ctx {
     fn materialize_out_dir(&self, key: &str, archive: &OutDirArchive) -> Result<()> {
         let parent = self.store.root.join("outdirs").join(key);
         let sentinel = parent.join(".ok");
-        if sentinel.is_file() {
+        if fs::read_to_string(&sentinel)
+            .ok()
+            .is_some_and(|contents| contents.trim() == archive.hash)
+        {
             Store::touch_used(&sentinel);
             return Ok(());
         }
@@ -8362,7 +8398,10 @@ impl Ctx {
     fn restore_out_dir_locked(&self, key: &str, archive: &OutDirArchive) -> Result<()> {
         let parent = self.store.root.join("outdirs").join(key);
         let sentinel = parent.join(".ok");
-        if sentinel.is_file() {
+        if fs::read_to_string(&sentinel)
+            .ok()
+            .is_some_and(|contents| contents.trim() == archive.hash)
+        {
             Store::touch_used(&sentinel);
             return Ok(());
         }
@@ -8377,7 +8416,7 @@ impl Ctx {
             let file = fs::File::open(self.store.cache_path(&archive.hash))
                 .context("opening cached OUT_DIR archive")?;
             crate::out_dir_archive::extract_out_dir(file, &staging_out)?;
-            fs::write(staging.join(".ok"), b"ok\n")?;
+            fs::write(staging.join(".ok"), format!("{}\n", archive.hash))?;
             fs::rename(&staging, &parent)
                 .with_context(|| format!("installing cached OUT_DIR {}", parent.display()))?;
             Ok(())
@@ -8854,8 +8893,11 @@ fn run_test_action(
         &spec.arguments,
         ctx.test_options.timeout,
     )?;
+    let dep_digests = compute_dep_digests(ctx, index, &|dep| results[dep].get(), &|_| None)
+        .context("test dependencies missing before test execution")?;
     let res = ActionResult {
         test_result: Some(TestResult { test_count }),
+        dep_digests,
         ..ActionResult::default()
     };
     Ok(UnitResult {
@@ -9675,12 +9717,83 @@ fn record_resolved_action(ctx: &Ctx, index: usize, action: &ResolvedAction) -> R
     Ok(())
 }
 
-fn lookup_cached_unit(
+fn compute_dep_digests<'a>(
+    ctx: &Ctx,
+    consumer_idx: usize,
+    get_result: &impl Fn(usize) -> Option<&'a UnitResult>,
+    get_meta: &impl Fn(usize) -> Option<&'a MetaOut>,
+) -> Option<Vec<DepDigest>> {
+    let self_pipelined = is_pipelined(ctx, consumer_idx);
+    let mut digests = Vec::new();
+    for dep in &ctx.units[consumer_idx].deps {
+        let (producer_key, artifact_hash) = match &dep.role {
+            DependencyRole::Extern(_) if self_pipelined && is_pipelined(ctx, dep.unit) => {
+                if let Some(meta) = get_meta(dep.unit) {
+                    (meta.action.key.clone(), meta.hash.clone())
+                } else {
+                    let result = get_result(dep.unit)?;
+                    let rmeta = result
+                        .res
+                        .outputs
+                        .iter()
+                        .find(|o| o.name.ends_with(".rmeta"))?;
+                    (result.action.key.clone(), rmeta.hash.clone())
+                }
+            }
+            DependencyRole::Extern(_)
+            | DependencyRole::BuildScriptCompile
+            | DependencyRole::BinaryExecutable
+            | DependencyRole::TestExecutable => {
+                let result = get_result(dep.unit)?;
+                let main = result.main.as_ref()?;
+                (result.action.key.clone(), main.hash.clone())
+            }
+            DependencyRole::BuildScriptOutput | DependencyRole::BuildScriptMetadata => {
+                let result = get_result(dep.unit)?;
+                let archive = result.res.out_dir.as_ref()?;
+                (result.action.key.clone(), archive.hash.clone())
+            }
+            DependencyRole::Other => {
+                let result = get_result(dep.unit)?;
+                if let Some(main) = result.main.as_ref() {
+                    (result.action.key.clone(), main.hash.clone())
+                } else if let Some(archive) = result.res.out_dir.as_ref() {
+                    (result.action.key.clone(), archive.hash.clone())
+                } else {
+                    continue;
+                }
+            }
+        };
+        digests.push(DepDigest {
+            role: dep.role.report_name().to_string(),
+            extern_name: dep.role.extern_name().map(ToOwned::to_owned),
+            producer_key,
+            artifact_hash,
+        });
+    }
+    digests.sort();
+    digests.dedup();
+    Some(digests)
+}
+
+fn dep_digests_match<'a>(
+    ctx: &Ctx,
+    consumer_idx: usize,
+    res: &ActionResult,
+    get_result: &impl Fn(usize) -> Option<&'a UnitResult>,
+    get_meta: &impl Fn(usize) -> Option<&'a MetaOut>,
+) -> bool {
+    let Some(expected) = compute_dep_digests(ctx, consumer_idx, get_result, get_meta) else {
+        return false;
+    };
+    expected == res.dep_digests
+}
+
+fn load_cached_unit(
     ctx: &Ctx,
     index: usize,
     action: Arc<ResolvedAction>,
-    probe: &str,
-) -> Result<Option<UnitResult>> {
+) -> Result<Option<(UnitResult, bool)>> {
     let started = Instant::now();
     let plan = &ctx.action_plans[index];
     if !plan.cache_policy.reads() {
@@ -9711,34 +9824,58 @@ fn lookup_cached_unit(
             return Ok(None);
         }
     };
+    let phases = Phases {
+        cache_ns: started.elapsed().as_nanos() as u64,
+        ..Phases::default()
+    };
+    let unit_result = if !compile {
+        UnitResult {
+            action,
+            cached: true,
+            res: result,
+            main: None,
+            phases,
+        }
+    } else {
+        finish_compile(plan, action, true, result, phases)?
+    };
+    Ok(Some((unit_result, compile)))
+}
+
+fn materialize_cached_unit(
+    ctx: &Ctx,
+    index: usize,
+    unit_result: UnitResult,
+    compile: bool,
+    probe: &str,
+) -> Result<UnitResult> {
+    let unit = &ctx.units[index];
     if compile {
-        ctx.materialize_action(index, &action.key, &result)?;
-        if !result.stderr.is_empty() && ctx.meta.packages[unit.pkg].source.is_none() {
-            eprint!("{}", result.stderr);
+        ctx.materialize_action(index, &unit_result.action.key, &unit_result.res)?;
+        if !unit_result.res.stderr.is_empty() && ctx.meta.packages[unit.pkg].source.is_none() {
+            eprint!("{}", unit_result.res.stderr);
         }
     }
-    record_resolved_action(ctx, index, &action)?;
+    record_resolved_action(ctx, index, &unit_result.action)?;
     ctx.report.update(|report| {
         report.units[index].cache = crate::report::UnitCache {
             result: crate::report::UnitCacheResult::Hit,
             probe: Some(probe.to_string()),
         };
     });
-    let phases = Phases {
-        cache_ns: started.elapsed().as_nanos() as u64,
-        ..Phases::default()
+    Ok(unit_result)
+}
+
+fn lookup_cached_unit(
+    ctx: &Ctx,
+    index: usize,
+    action: Arc<ResolvedAction>,
+    probe: &str,
+) -> Result<Option<UnitResult>> {
+    let Some((unit_result, compile)) = load_cached_unit(ctx, index, action)? else {
+        return Ok(None);
     };
-    if !compile {
-        Ok(Some(UnitResult {
-            action,
-            cached: true,
-            res: result,
-            main: None,
-            phases,
-        }))
-    } else {
-        finish_compile(plan, action, true, result, phases).map(Some)
-    }
+    materialize_cached_unit(ctx, index, unit_result, compile, probe).map(Some)
 }
 
 fn requested_units(ctx: &Ctx) -> Vec<usize> {
@@ -9774,7 +9911,9 @@ fn requested_units(ctx: &Ctx) -> Vec<usize> {
 /// metadata from the shared pool, so their dependency artifacts must also be
 /// materialized even though those actions do not execute.
 fn prepare_demand(ctx: &Ctx, results: &[OnceLock<UnitResult>]) -> Result<(Vec<bool>, usize)> {
-    let mut cached = 0;
+    let n = ctx.units.len();
+    let mut preloaded: Vec<Option<(UnitResult, bool, &'static str)>> =
+        (0..n).map(|_| None).collect();
     let needed = demanded_units(ctx, &mut |index| {
         let plan = &ctx.action_plans[index];
         if !plan.cache_policy.reads() {
@@ -9787,8 +9926,9 @@ fn prepare_demand(ctx: &Ctx, results: &[OnceLock<UnitResult>]) -> Result<(Vec<bo
             }
             return Ok(false);
         }
-        let result = if let Some(candidate) = &plan.candidate {
-            lookup_cached_unit(ctx, index, candidate.clone(), "found")?
+        let loaded = if let Some(candidate) = &plan.candidate {
+            load_cached_unit(ctx, index, candidate.clone())?
+                .map(|(ur, compile)| (ur, compile, "found"))
         } else {
             ctx.report.update(|report| {
                 report.units[index].cache = crate::report::UnitCache {
@@ -9798,16 +9938,89 @@ fn prepare_demand(ctx: &Ctx, results: &[OnceLock<UnitResult>]) -> Result<(Vec<bo
             });
             None
         };
-        let result = match result {
-            Some(result) => Some(result),
-            None => remote_cache::lookup_local(ctx, index)?,
+        let loaded = match loaded {
+            Some(loaded) => Some(loaded),
+            None => remote_cache::load_local_candidate(ctx, index)?
+                .map(|(ur, compile)| (ur, compile, "imported")),
         };
-        if let Some(result) = result {
-            let _ = results[index].set(result);
-            cached += 1;
+        if let Some(loaded) = loaded {
+            preloaded[index] = Some(loaded);
         }
-        Ok(results[index].get().is_some())
+        Ok(preloaded[index].is_some())
     })?;
+
+    // Validate consumed intermediates bottom-up before committing or
+    // materializing anything. Any preloaded unit that has an unsatisfied
+    // dependent must agree with its resolved dependencies' artifact digests;
+    // unexpanded terminal root hits retain their cutoff without needing deps.
+    let mut rdeps: Vec<Vec<usize>> = vec![vec![]; n];
+    for (i, unit) in ctx.units.iter().enumerate() {
+        if !needed[i] {
+            continue;
+        }
+        for dep in &unit.deps {
+            if needed[dep.unit] {
+                rdeps[dep.unit].push(i);
+            }
+        }
+    }
+    let mut visited = vec![false; n];
+    let mut topo = Vec::with_capacity(n);
+    fn dfs_topo(
+        ctx: &Ctx,
+        idx: usize,
+        needed: &[bool],
+        visited: &mut [bool],
+        out: &mut Vec<usize>,
+    ) {
+        if visited[idx] || !needed[idx] {
+            return;
+        }
+        visited[idx] = true;
+        for dep in &ctx.units[idx].deps {
+            dfs_topo(ctx, dep.unit, needed, visited, out);
+        }
+        out.push(idx);
+    }
+    for i in 0..n {
+        dfs_topo(ctx, i, &needed, &mut visited, &mut topo);
+    }
+    for &i in &topo {
+        let Some((ref ur, _, probe)) = preloaded[i] else {
+            continue;
+        };
+        let has_unsatisfied_consumer = rdeps[i]
+            .iter()
+            .any(|&consumer| needed[consumer] && preloaded[consumer].is_none());
+        let deps_demanded = ctx.units[i].deps.iter().any(|dep| needed[dep.unit]);
+        if !has_unsatisfied_consumer && !deps_demanded {
+            continue;
+        }
+        let consistent = dep_digests_match(
+            ctx,
+            i,
+            &ur.res,
+            &|dep| preloaded[dep].as_ref().map(|(r, _, _)| r),
+            &|_| None,
+        );
+        if !consistent {
+            if probe == "imported" && !ctx.remote_keys.is_empty() {
+                fs::remove_file(remote_cache::alias_path(ctx, i)).ok();
+            }
+            preloaded[i] = None;
+        }
+    }
+
+    let mut cached = 0;
+    for (index, slot) in preloaded.into_iter().enumerate() {
+        let Some((ur, compile, probe)) = slot else {
+            continue;
+        };
+        let ur = materialize_cached_unit(ctx, index, ur, compile, probe)?;
+        let _ = results[index].set(ur);
+        cached += 1;
+    }
+    let needed = demanded_units(ctx, &mut |index| Ok(results[index].get().is_some()))?;
     Ok((needed, cached))
 }
 
@@ -9877,6 +10090,7 @@ struct SchedState {
     indeg: Vec<usize>,
     started: Vec<bool>,
     wanted: Vec<bool>,
+    staged_remote: Vec<Option<(remote_cache::Record, crate::report::RemoteDownload)>>,
     in_flight: usize,
     errors: Vec<String>,
     summary: ScheduleSummary,
@@ -10012,6 +10226,7 @@ fn schedule(
             let _ = metas[index].set(MetaOut {
                 action: result.action.clone(),
                 file: Store::pool_file_name(&metadata.name, &result.action.key),
+                hash: metadata.hash.clone(),
             });
         }
     }
@@ -10046,6 +10261,7 @@ fn schedule(
         indeg,
         started: vec![false; n],
         wanted: needed.clone(),
+        staged_remote: (0..n).map(|_| None).collect(),
         in_flight: 0,
         errors: Vec::new(),
         summary: ScheduleSummary {
@@ -10086,6 +10302,13 @@ fn schedule(
         .unwrap_or(4)
         .min(missing.max(1));
 
+    let has_unsatisfied_dependent = |idx: usize, st: &SchedState| -> bool {
+        rdeps_meta[idx]
+            .iter()
+            .chain(&rdeps_full[idx])
+            .any(|&consumer| st.wanted[consumer] && results[consumer].get().is_none())
+    };
+
     let complete = |idx: usize, res: Result<UnitResult>, prune: bool| {
         t_end[idx].store(t_sched.elapsed().as_nanos() as u64, Relaxed);
         cancel_downloads[idx].store(true, Relaxed);
@@ -10120,6 +10343,7 @@ fn schedule(
                         let _ = metas[idx].set(MetaOut {
                             action: ur.action.clone(),
                             file: Store::pool_file_name(&rm.name, &ur.action.key),
+                            hash: rm.hash.clone(),
                         });
                     }
                     for &j in &rdeps_meta[idx] {
@@ -10177,6 +10401,18 @@ fn schedule(
             // Cut off satisfied roots atomically with their completion,
             // before another worker can claim now-unneeded dependencies.
             refresh_artifact_demand(ctx, &mut st, results, &cancel_downloads);
+            // Any staged root whose consumers just completed can now install
+            // as a terminal hit and cut off its own dependencies.
+            for u in 0..n {
+                if st.staged_remote[u].is_some()
+                    && st.wanted[u]
+                    && !st.started[u]
+                    && results[u].get().is_none()
+                    && !has_unsatisfied_dependent(u, &st)
+                {
+                    st.ready.push(u);
+                }
+            }
         }
         drop(st);
         cv.notify_all();
@@ -10279,6 +10515,8 @@ fn schedule(
                         };
                         // Installation cannot overlap local publication. A running
                         // compiler owns cleanup and installation of its replacement.
+                        // Non-terminal remote records must also agree with the
+                        // resolved dependency closure before entering results/pool.
                         {
                             let mut st = state.lock().unwrap();
                             if cancel.load(Relaxed)
@@ -10291,6 +10529,28 @@ fn schedule(
                                     index,
                                     download,
                                     Err(crate::remote::ReadCancelled.into()),
+                                );
+                                return;
+                            }
+                            let needs_dep_check = has_unsatisfied_dependent(index, &st);
+                            if needs_dep_check && st.indeg[index] > 0 {
+                                st.staged_remote[index] = Some((record, download));
+                                return;
+                            }
+                            if needs_dep_check
+                                && !dep_digests_match(
+                                    ctx,
+                                    index,
+                                    &record.result,
+                                    &|dep| results[dep].get(),
+                                    &|dep| metas[dep].get(),
+                                )
+                            {
+                                drop(st);
+                                finish_download(
+                                    index,
+                                    download,
+                                    Err(anyhow::anyhow!("dependency artifact digest mismatch")),
                                 );
                                 return;
                             }
@@ -10342,21 +10602,31 @@ fn schedule(
         let mut compilers = Vec::new();
         for _ in 0..workers {
             compilers.push(scope.spawn(|| loop {
-                let idx = {
+                let (idx, staged, staged_needs_dep_check, ready_to_compile) = {
                     let mut st = state.lock().unwrap();
                     loop {
                         if let Some(i) = st.ready.pop() {
                             if st.started[i] || !st.wanted[i] || results[i].get().is_some() {
                                 continue;
                             }
+                            let needs_dep_check = has_unsatisfied_dependent(i, &st);
+                            let ready_to_compile = st.indeg[i] == 0;
+                            if !ready_to_compile
+                                && !(st.staged_remote[i].is_some() && !needs_dep_check)
+                            {
+                                continue;
+                            }
+                            let staged = st.staged_remote[i].take();
                             st.started[i] = true;
-                            if compiler_races[i].is_none() {
-                                cancel_downloads[i].store(true, Relaxed);
-                            } else {
-                                let _ = urgent_downloads.send(i);
+                            if staged.is_none() {
+                                if compiler_races[i].is_none() {
+                                    cancel_downloads[i].store(true, Relaxed);
+                                } else {
+                                    let _ = urgent_downloads.send(i);
+                                }
                             }
                             st.in_flight += 1;
-                            break i;
+                            break (i, staged, needs_dep_check, ready_to_compile);
                         }
                         // Never wait for pending GETs once local work is done.
                         if st.in_flight == 0 {
@@ -10366,6 +10636,57 @@ fn schedule(
                     }
                 };
                 t_start[idx].store(t_sched.elapsed().as_nanos() as u64, Relaxed);
+                if let Some((record, download)) = staged {
+                    let compatible = !staged_needs_dep_check
+                        || dep_digests_match(
+                            ctx,
+                            idx,
+                            &record.result,
+                            &|dep| results[dep].get(),
+                            &|dep| metas[dep].get(),
+                        );
+                    if compatible {
+                        match remote_cache::install(ctx, idx, record) {
+                            Ok(result) => {
+                                complete(idx, Ok(result), true);
+                                finish_download(idx, download, Ok(true));
+                                continue;
+                            }
+                            Err(error) => {
+                                finish_download(
+                                    idx,
+                                    download,
+                                    Err(error.context("installing remote result")),
+                                );
+                            }
+                        }
+                    } else {
+                        finish_download(
+                            idx,
+                            download,
+                            Err(anyhow::anyhow!("dependency artifact digest mismatch")),
+                        );
+                    }
+                    if !ready_to_compile {
+                        let mut st = state.lock().unwrap();
+                        st.started[idx] = false;
+                        st.in_flight -= 1;
+                        if st.indeg[idx] == 0 && st.wanted[idx] && results[idx].get().is_none() {
+                            st.ready.push(idx);
+                        }
+                        drop(st);
+                        cv.notify_all();
+                        continue;
+                    }
+                    // Staged remote candidate was rejected or failed install:
+                    // compile locally without racing another download.
+                    complete(
+                        idx,
+                        run_unit(ctx, idx, results, &metas, &fire_meta, None),
+                        false,
+                    );
+                    continue;
+                }
                 let race = compiler_races[idx].as_ref();
                 let local_start = Instant::now();
                 let local = run_unit(ctx, idx, results, &metas, &fire_meta, race);
@@ -10421,6 +10742,16 @@ fn schedule(
         }
     });
     let mut st = state.into_inner().unwrap();
+    for (index, staged) in st.staged_remote.iter_mut().enumerate() {
+        if let Some((_, mut download)) = staged.take() {
+            download.end_ns = ctx.report.elapsed_ns();
+            download.outcome = RemoteDownloadOutcome::Cancelled;
+            download.detail = Some("action no longer needed".into());
+            ctx.report
+                .update(|report| report.remote_downloads.push(download));
+            let _ = index;
+        }
+    }
     st.summary.skipped = (0..n)
         .filter(|&index| !st.started[index] && results[index].get().is_none())
         .count();
@@ -10704,11 +11035,15 @@ fn run_unit(
         )?;
     }
     if let Some(candidate) = &candidate {
-        if let Some(result) = lookup_cached_unit(ctx, idx, candidate.clone(), "found_after_wait")? {
-            if let Some(race) = race {
-                race.commit_local()?;
+        if let Some((result, is_compile)) = load_cached_unit(ctx, idx, candidate.clone())? {
+            if dep_digests_match(ctx, idx, &result.res, &|dep| results[dep].get(), &|dep| {
+                metas[dep].get()
+            }) {
+                if let Some(race) = race {
+                    race.commit_local()?;
+                }
+                return materialize_cached_unit(ctx, idx, result, is_compile, "found_after_wait");
             }
-            return Ok(result);
         }
         if matches!(candidate.resolution, KeyResolution::RegistryStatic) {
             record_resolved_action(ctx, idx, candidate)?;
@@ -10847,7 +11182,7 @@ fn run_rustc_streaming(
     fire_meta: &(dyn Fn(usize, MetaOut) + Sync),
     race: Option<&compiler_race::Race>,
     stderr_path: &Path,
-) -> Result<(bool, String, Option<Arc<ResolvedAction>>)> {
+) -> Result<(bool, String, Option<(Arc<ResolvedAction>, String)>)> {
     use std::io::BufRead;
     let pkg_name = &ctx.meta.packages[ctx.units[uidx].pkg].name;
     let mut rendered = String::new();
@@ -10869,15 +11204,16 @@ fn run_rustc_streaming(
                         .map(|f| f.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     let pool_name = Store::pool_file_name(&file, &action.key);
-                    ctx.store.materialize_pool(&hash, &pool_name, false)?;
+                    ctx.store.materialize_pool_meta(&hash, &pool_name)?;
                     fire_meta(
                         uidx,
                         MetaOut {
                             action: action.clone(),
                             file: pool_name,
+                            hash: hash.clone(),
                         },
                     );
-                    resolved_action = Some(action);
+                    resolved_action = Some((action, hash));
                 } else if let Some(r) = v.get("rendered").and_then(|r| r.as_str()) {
                     rendered.push_str(r);
                 }
@@ -11814,7 +12150,7 @@ fn compile(
     let default_bs = BuildScriptOut::default();
     let mut bs: &BuildScriptOut = &default_bs;
     let mut out_key = String::new();
-    let mut externs: Vec<(String, String)> = Vec::new();
+    let mut externs: Vec<(String, PathBuf)> = Vec::new();
     for d in &unit.deps {
         if let DependencyRole::Extern(name) = &d.role {
             if self_pipelined && is_pipelined(ctx, d.unit) {
@@ -11822,12 +12158,17 @@ fn compile(
                 // Its resolved producer key and predictable filename are
                 // incorporated into the consumer's execution specification.
                 let m = metas[d.unit].get().context("dependency rmeta missing")?;
-                externs.push((name.clone(), m.file.clone()));
+                externs.push((name.clone(), ctx.pool_meta.join(&m.file)));
             } else {
                 let r = results[d.unit].get().context("dependency result missing")?;
                 let m = r.main.as_ref().context("dependency artifact missing")?;
                 let file = Store::pool_file_name(&m.name, &r.action.key);
-                externs.push((name.clone(), file));
+                let dir = if m.name.ends_with(".rmeta") {
+                    &ctx.pool_meta
+                } else {
+                    &ctx.pool_link
+                };
+                externs.push((name.clone(), dir.join(file)));
             }
         } else if matches!(d.role, DependencyRole::BuildScriptOutput) {
             let r = results[d.unit].get().context("dependency result missing")?;
@@ -11844,6 +12185,10 @@ fn compile(
         }
     }
     externs.sort();
+    let dep_digests = compute_dep_digests(ctx, uidx, &|dep| results[dep].get(), &|dep| {
+        metas[dep].get()
+    })
+    .context("compile dependencies missing before execution")?;
 
     let declared_feature_values = pkg
         .features
@@ -12159,11 +12504,10 @@ fn compile(
     }
     if let Some(d) = &incr_dir {
         cmd.arg(format!("-Cincremental={}", d.display()));
-        if std::env::var_os("CORGI_INCR_INFO").is_some() {
+        if spec.incr_info {
             // Debug aid: rustc reports session hard-link counts on stderr.
-            // RUSTC_BOOTSTRAP flips the tracked unstable-features option,
-            // so toggling this costs one full-red loop each way and keeps
-            // its own session lineage while set.
+            // Keyed in CompileActionSpec so toggling it cannot share action
+            // keys with normal builds.
             cmd.arg("-Zincremental-info");
             cmd.env("RUSTC_BOOTSTRAP", "1");
         }
@@ -12181,11 +12525,15 @@ fn compile(
     cmd.arg(format!("-Cmetadata={}", ctx.idents[uidx]));
     cmd.arg(format!("-Cextra-filename=-{ef16}"));
     cmd.arg("--out-dir").arg(&outdir);
+    if !is_linking(ctx, uidx) {
+        cmd.arg("-L")
+            .arg(format!("dependency={}", ctx.pool_meta.display()));
+    }
     cmd.arg("-L")
-        .arg(format!("dependency={}", ctx.pool.display()));
-    for (name, file) in &externs {
+        .arg(format!("dependency={}", ctx.pool_link.display()));
+    for (name, path) in &externs {
         cmd.arg("--extern")
-            .arg(format!("{name}={}", ctx.pool.join(file).display()));
+            .arg(format!("{name}={}", path.display()));
     }
     // A proc-macro target gets the compiler's own `proc_macro` crate in
     // every mode — including its --test harness, which compiles as a plain
@@ -12330,9 +12678,9 @@ fn compile(
 
     let t_val = Instant::now();
     ctx.check_action_needed(uidx)?;
-    let action = match streamed_action {
-        Some(action) => action,
-        None => finalize_action()?,
+    let (action, streamed_rmeta_hash) = match streamed_action {
+        Some((action, hash)) => (action, Some(hash)),
+        None => (finalize_action()?, None),
     };
     phases.validate_ns = t_val.elapsed().as_nanos() as u64;
     fs::remove_file(&dep_file).ok(); // references the tmp outdir; never cached
@@ -12389,12 +12737,24 @@ location-free — resolve paths at runtime instead of baking them in at build ti
     incr_lock.take();
 
     let t_finish = Instant::now();
+    if let Some(expected_hash) = streamed_rmeta_hash {
+        let final_rmeta = outputs
+            .iter()
+            .find(|o| o.name.ends_with(".rmeta"))
+            .context("final rmeta missing after pipelined metadata publication")?;
+        anyhow::ensure!(
+            final_rmeta.hash == expected_hash,
+            "final rmeta digest ({}) differed from early pipelined rmeta ({expected_hash})",
+            final_rmeta.hash
+        );
+    }
     let res = ActionResult {
         outputs,
         stderr,
         bs: None,
         out_dir: None,
         test_result: None,
+        dep_digests,
     };
     // Never record an action whose outputs are incomplete: a poisoned
     // record would replay the failure from cache on every future run.
@@ -12776,7 +13136,7 @@ fn run_build_script(
     fs::create_dir_all(&stage_out)?;
     let stage_out_dir = ctx.out_dir(&key);
     let script_path = ctx
-        .pool
+        .pool_link
         .join(Store::pool_file_name(&script.name, &script_key));
     let scratch = ctx.store.tmp_path("scratch");
     fs::create_dir_all(&scratch)?;
@@ -12909,20 +13269,28 @@ fn run_build_script(
     )?;
     phases.ingest_ns = archive_started.elapsed().as_nanos() as u64;
     phases.ingest_bytes = out_dir.size;
+    let dep_digests = compute_dep_digests(ctx, uidx, &|dep| results[dep].get(), &|_| None)
+        .context("build-script dependencies missing before execution")?;
+    let out_dir_hash = out_dir.hash.clone();
     let res = ActionResult {
         outputs: vec![],
         stderr,
         bs: Some(bs),
         out_dir: Some(out_dir),
         test_result: None,
+        dep_digests,
     };
     if let Some(race) = race {
         race.commit_local()?;
     }
-    // Commit order: archive, sentinel (local OUT_DIR complete), then action
-    // record (saved by run_unit). A crash before the record leaves only reclaimable CAS/local
-    // state; a missing local directory after commit is restored from tar.
-    ctx.store.write_atomic(&final_parent.join(".ok"), b"ok\n")?;
+    // Commit order: archive, sentinel (identifying the exact archive hash),
+    // then action record (saved by run_unit). A crash before the record leaves
+    // only reclaimable CAS/local state; a missing local directory after commit
+    // is restored from tar.
+    ctx.store.write_atomic(
+        &final_parent.join(".ok"),
+        format!("{out_dir_hash}\n").as_bytes(),
+    )?;
     unfinished.0.clear();
     Ok(UnitResult {
         action,

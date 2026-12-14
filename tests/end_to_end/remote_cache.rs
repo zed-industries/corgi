@@ -186,20 +186,17 @@ fn cache_publishes_dependencies_while_build_or_test_is_running() {
             thread::sleep(Duration::from_millis(10));
         }
         let deadline = Instant::now() + Duration::from_secs(20);
-        let mut published_early = false;
+        let mut published_blobs_early = false;
+        let mut published_action_early = false;
         while Instant::now() < deadline {
             let objects = fixture.remote.objects.lock().unwrap();
-            published_early = compiler_running(&fixture.store)
-                && objects
-                    .bytes
-                    .iter()
-                    .filter(|(path, _)| path.contains("/actions/"))
-                    .any(|(_, bytes)| {
-                        serde_json::from_slice::<Value>(bytes).unwrap()["spec"]["target"]["name"]
-                            == "dependency"
-                    });
+            let running = compiler_running(&fixture.store);
+            published_blobs_early =
+                running && objects.bytes.keys().any(|path| path.contains("/blobs/"));
+            published_action_early |=
+                running && objects.bytes.keys().any(|path| path.contains("/actions/"));
             drop(objects);
-            if published_early || child.try_wait().unwrap().is_some() {
+            if published_blobs_early || child.try_wait().unwrap().is_some() {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
@@ -208,9 +205,13 @@ fn cache_publishes_dependencies_while_build_or_test_is_running() {
         let output = child.wait_with_output().unwrap();
         assert_success(&output, &format!("cache {command}"));
         assert!(
-            published_early,
-            "cache {command}: dependency must publish before root finishes; requests: {:?}",
+            published_blobs_early,
+            "cache {command}: dependency blobs must upload before root finishes; requests: {:?}",
             fixture.remote.objects.lock().unwrap().requests
+        );
+        assert!(
+            !published_action_early,
+            "cache {command}: action records must not be published before build succeeds"
         );
     }
 }
@@ -427,7 +428,7 @@ fn best_effort_upload_defers_remaining_uploads_to_cache_upload() {
     fs::write(
         &bad_store,
         serde_json::json!({
-            "namespace": "corgi/v3",
+            "namespace": "corgi/v4",
             "store_root": "/nonexistent/store",
             "entries": []
         })
@@ -691,14 +692,20 @@ fn remote_build_cache_lifecycle() {
     assert_ne!(incremental["action_key"], non_incremental["action_key"]);
     mixed.remote.retain_record(&path, &incremental);
     mixed.clear_results();
-    let key = incremental["action_key"].as_str().unwrap();
+    let first_blob = incremental["blobs"]
+        .as_array()
+        .unwrap()
+        .first()
+        .unwrap()
+        .as_str()
+        .unwrap();
     fs::remove_file(mixed.release_path()).unwrap();
     symlink(
         mixed
             .store
             .join("cache")
-            .join(&key[..2])
-            .join(format!("{key}.json")),
+            .join(&first_blob[..2])
+            .join(first_blob),
         mixed.release_path(),
     )
     .unwrap();
@@ -733,7 +740,7 @@ fn remote_build_cache_lifecycle() {
         .unwrap()["hash"]
         .as_str()
         .unwrap();
-    let blob_path = format!("corgi/v3/blobs/{binary_hash}");
+    let blob_path = format!("corgi/v4/blobs/{binary_hash}");
     fixture.remote.retain_record(&record_path, &record);
     fixture.clear_results();
     // An unrelated nested build output must not change the remote source key.
@@ -1133,6 +1140,236 @@ fn uncached() {
     assert!(fixture.workspace.join("cached-ran").exists());
 }
 
+#[test]
+fn rejects_incompatible_remote_intermediate_and_rebuilds_locally() {
+    let fixture = Fixture::new("remote-poisoned-intermediate");
+    let manifest = fs::read_to_string(fixture.workspace.join("Cargo.toml")).unwrap();
+    fixture.write(
+        "Cargo.toml",
+        &format!("{manifest}middle = {{ path = \"middle\" }}\n"),
+    );
+    fixture.write(
+        "middle/Cargo.toml",
+        "[package]\nname = \"middle\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [dependencies]\ndependency = { path = \"../dependency\" }\n",
+    );
+    fixture.write(
+        "middle/src/lib.rs",
+        "pub fn value() -> u32 { dependency::value() }\n",
+    );
+    fixture.write(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", middle::value()); }\n",
+    );
+
+    // Variant A: clean baseline uploaded to R2.
+    fixture.run(&["build", "--upload"]);
+    let (dep_path_a, dep_record_a) = fixture
+        .remote
+        .record(|record| record["spec"]["target"]["name"] == "dependency");
+    let (middle_path_a, middle_record_a) = fixture
+        .remote
+        .record(|record| record["spec"]["target"]["name"] == "middle");
+    let variant_a_objects = fixture.remote.objects.lock().unwrap().bytes.clone();
+
+    // Variant B: change dependency's SVH, compile middle against Variant B.
+    fixture.write(
+        "dependency/src/lib.rs",
+        "pub fn value() -> u32 { 42 }\nfn _different_svh() {}\n",
+    );
+    fixture.run(&["build", "--upload"]);
+    let (_, middle_record_b) = fixture.remote.record(|record| {
+        record["spec"]["target"]["name"] == "middle"
+            && record["remote_key"] != middle_record_a["remote_key"]
+    });
+    let variant_b_objects = fixture.remote.objects.lock().unwrap().bytes.clone();
+
+    // Revert source to Variant A, then poison R2: keep dependency(Variant A)
+    // alongside middle(Variant A's key, but Variant B's .rmeta/.rlib & dep_digests)
+    // and drop app so app must link locally against middle + dependency.
+    fixture.write("dependency/src/lib.rs", "pub fn value() -> u32 { 42 }\n");
+    let mut poisoned_middle = middle_record_a.clone();
+    poisoned_middle["result"]["outputs"] = middle_record_b["result"]["outputs"].clone();
+    poisoned_middle["result"]["dep_digests"] = middle_record_b["result"]["dep_digests"].clone();
+    poisoned_middle["blobs"] = middle_record_b["blobs"].clone();
+
+    {
+        let mut objects = fixture.remote.objects.lock().unwrap();
+        objects.bytes.clear();
+        for (path, bytes) in variant_a_objects {
+            if path == dep_path_a || path.contains("/blobs/") {
+                objects.bytes.insert(path, bytes);
+            }
+        }
+        for (path, bytes) in variant_b_objects {
+            if path.contains("/blobs/") {
+                objects.bytes.insert(path, bytes);
+            }
+        }
+        objects
+            .bytes
+            .insert(middle_path_a, serde_json::to_vec(&poisoned_middle).unwrap());
+    }
+
+    // Cold local store: middle's poisoned R2 candidate must be rejected on
+    // dependency digest mismatch, rebuilt locally against dependency(A), and
+    // app must link and run cleanly instead of failing with E0463.
+    fixture.clear_results();
+    let _ = dep_record_a;
+    fixture.run(&["build"]);
+    let report = fixture.report();
+    assert_eq!(
+        report_unit(&report, "dependency", "compile")["cache"]["probe"],
+        "remote"
+    );
+    assert_unit_cache(&report, "middle", "compile", "middle", "miss");
+    assert!(
+        report["remote_downloads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|download| {
+                download["remote_key"] == middle_record_a["remote_key"]
+                    && download["outcome"] == "failed"
+                    && download["detail"].as_str().is_some_and(|detail| {
+                        detail.contains("dependency artifact digest mismatch")
+                    })
+            }),
+        "expected poisoned middle download to be rejected: {report:#}"
+    );
+    fixture.assert_binary_output("42\n");
+}
+
+#[test]
+fn conflicting_remote_producer_suppresses_dependent_publication() {
+    let fixture = Fixture::new("remote-conflict-upload");
+    let manifest = fs::read_to_string(fixture.workspace.join("Cargo.toml")).unwrap();
+    fixture.write(
+        "Cargo.toml",
+        &format!("{manifest}middle = {{ path = \"middle\" }}\n"),
+    );
+    fixture.write(
+        "middle/Cargo.toml",
+        "[package]\nname = \"middle\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [dependencies]\ndependency = { path = \"../dependency\" }\n",
+    );
+    fixture.write(
+        "middle/src/lib.rs",
+        "pub fn value() -> u32 { dependency::value() }\n",
+    );
+    fixture.write(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", middle::value()); }\n",
+    );
+
+    // Produce Variant A and Variant B records for dependency.
+    fixture.run(&["build", "--upload"]);
+    let (dep_path_a, dep_record_a) = fixture
+        .remote
+        .record(|record| record["spec"]["target"]["name"] == "dependency");
+    fixture.write(
+        "dependency/src/lib.rs",
+        "pub fn value() -> u32 { 42 }\nfn _variant_b() {}\n",
+    );
+    fixture.run(&["build", "--upload"]);
+    let (_, dep_record_b) = fixture.remote.record(|record| {
+        record["spec"]["target"]["name"] == "dependency"
+            && record["remote_key"] != dep_record_a["remote_key"]
+    });
+    let variant_b_objects = fixture.remote.objects.lock().unwrap().bytes.clone();
+
+    // Seed R2 with a conflicting twin under dependency's Variant A remote_key.
+    fixture.write("dependency/src/lib.rs", "pub fn value() -> u32 { 42 }\n");
+    let mut conflicting_dep = dep_record_a.clone();
+    conflicting_dep["result"]["outputs"] = dep_record_b["result"]["outputs"].clone();
+    conflicting_dep["blobs"] = dep_record_b["blobs"].clone();
+    // Build Variant A locally into a fresh store with R2 empty (simulating
+    // Builder 2 compiling concurrently while Builder 1 races to publish Variant B).
+    fixture.remote.objects.lock().unwrap().bytes.clear();
+    fixture.clear_results();
+    let pending_path = fixture.directory.path.join("conflict-pending.json");
+    fixture.run(&["build", "--pending-uploads", pending_path.to_str().unwrap()]);
+
+    // Before Builder 2 publishes, Builder 1 wins R2 with a conflicting twin
+    // under dependency's Variant A remote_key.
+    {
+        let mut objects = fixture.remote.objects.lock().unwrap();
+        for (path, bytes) in variant_b_objects {
+            if path.contains("/blobs/") {
+                objects.bytes.insert(path, bytes);
+            }
+        }
+        objects.bytes.insert(
+            dep_path_a.clone(),
+            serde_json::to_vec(&conflicting_dep).unwrap(),
+        );
+    }
+
+    let upload_output = fixture.run(&["cache", "upload", pending_path.to_str().unwrap()]);
+    assert!(
+        upload_output.contains("skipping dependents of dependency")
+            || upload_output.contains("holds a different artifact variant"),
+        "expected conflict warning during upload: {upload_output}"
+    );
+    let action_targets: Vec<String> = fixture
+        .remote
+        .objects
+        .lock()
+        .unwrap()
+        .bytes
+        .iter()
+        .filter(|(path, _)| path.contains("/actions/"))
+        .map(|(_, bytes)| {
+            serde_json::from_slice::<Value>(bytes).unwrap()["spec"]["target"]["name"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert!(
+        !action_targets
+            .iter()
+            .any(|name| name == "middle" || name == "app"),
+        "dependents of a conflicting producer must not be published: {action_targets:?}"
+    );
+}
+
+#[test]
+fn failed_build_publishes_no_records_or_pending_manifest() {
+    let fixture = Fixture::new("remote-failed-build");
+    fixture.write("src/main.rs", "fn main() { let _: u32 = \"not a u32\"; }\n");
+    let pending_path = fixture.directory.path.join("failed-pending.json");
+    let output = fixture
+        .command(&[
+            "build",
+            "--upload",
+            "--pending-uploads",
+            pending_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_failure(&output, "broken build must fail");
+    let pending: Value = serde_json::from_slice(&fs::read(&pending_path).unwrap()).unwrap();
+    assert!(
+        pending["entries"].as_array().unwrap().is_empty(),
+        "failed build must leave the pending-uploads manifest empty: {pending:#}"
+    );
+    let action_keys: Vec<String> = fixture
+        .remote
+        .objects
+        .lock()
+        .unwrap()
+        .bytes
+        .keys()
+        .filter(|path| path.contains("/actions/"))
+        .cloned()
+        .collect();
+    assert!(
+        action_keys.is_empty(),
+        "failed build must publish zero action records, found: {action_keys:?}"
+    );
+}
+
 const PRIVATE_URL: &str =
     "https://00000000000000000000000000000000.r2.cloudflarestorage.com/bucket";
 
@@ -1292,6 +1529,8 @@ os.execvp(tool, [tool, *sys.argv[1:]])
             "cache",
             "manifests",
             "pool",
+            "pool-link",
+            "pool-meta",
             "remote-actions",
             "outdirs",
             "incr",
@@ -1404,7 +1643,7 @@ impl HttpCache {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|hash| format!("corgi/v3/blobs/{}", hash.as_str().unwrap())),
+                .map(|hash| format!("corgi/v4/blobs/{}", hash.as_str().unwrap())),
         );
         self.objects
             .lock()
@@ -1566,7 +1805,7 @@ fn serve(
                     for hash in record["blobs"].as_array().unwrap() {
                         assert!(
                             state.bytes.contains_key(&format!(
-                                "corgi/v3/blobs/{}",
+                                "corgi/v4/blobs/{}",
                                 hash.as_str().unwrap()
                             )),
                             "blobs must be published before records"

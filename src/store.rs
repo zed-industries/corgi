@@ -368,6 +368,8 @@ impl Store {
         for d in [
             "cache",
             "pool",
+            "pool-link",
+            "pool-meta",
             "bins",
             "outdirs",
             "tmp",
@@ -684,32 +686,90 @@ impl Store {
         }
     }
 
-    /// Hard-link a CAS blob into the pool under its rustc-visible file name.
-    /// Names embed the producing action's key (pool_file_name), so an
-    /// existing entry with different bytes can only be a nondeterministic
-    /// twin from a concurrent run of the same action: interchangeable, so
-    /// the first writer wins and an existing name is never re-pointed —
-    /// consumers may already hold the path.
-    pub fn materialize_pool(
+    /// Hard-link a CAS blob into the linkable pool (`pool-link/`) under its
+    /// rustc-visible file name. Only completed libraries, proc-macros, and
+    /// executables live here — never `.rmeta` files — so linking compiles
+    /// scanning `-L dependency=pool-link` can never be shadowed by an orphan
+    /// metadata-only candidate.
+    pub fn materialize_pool_link(
         &self,
         hash: &str,
         file_name: &str,
         executable: bool,
     ) -> Result<PathBuf> {
-        let dest = self.root.join("pool").join(file_name);
+        self.materialize_in_pool_dir("pool-link", hash, file_name, executable)
+    }
+
+    /// Hard-link a CAS `.rmeta` blob into the metadata pool (`pool-meta/`).
+    /// Non-linking compiles (`Lib`, `check`, `clippy`) scan both `pool-meta/`
+    /// and `pool-link/`; linking compiles never scan `pool-meta/`.
+    pub fn materialize_pool_meta(&self, hash: &str, file_name: &str) -> Result<PathBuf> {
+        self.materialize_in_pool_dir("pool-meta", hash, file_name, false)
+    }
+
+    fn materialize_in_pool_dir(
+        &self,
+        pool_dir: &str,
+        hash: &str,
+        file_name: &str,
+        executable: bool,
+    ) -> Result<PathBuf> {
+        let dest = self.root.join(pool_dir).join(file_name);
+        let src = self.cache_path(hash);
+        if executable {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(&src)?.permissions();
+                if perms.mode() & 0o111 != 0o111 {
+                    perms.set_mode(0o755);
+                    fs::set_permissions(&src, perms)?;
+                }
+            }
+        }
+        #[cfg(unix)]
+        if let (Ok(dest_meta), Ok(src_meta)) = (fs::symlink_metadata(&dest), fs::metadata(&src)) {
+            use std::os::unix::fs::MetadataExt;
+            if dest_meta.dev() == src_meta.dev() && dest_meta.ino() == src_meta.ino() {
+                return Ok(dest);
+            }
+            // Different blob under the same action key: atomically re-point so
+            // consumers see the exact blob hash recorded in ActionResult rather
+            // than a stale twin whose SVH may not match.
+            let tmp = self.tmp_path("pool-replace");
+            hard_link_cas(&src, &tmp)?;
+            if let Err(e) = fs::rename(&tmp, &dest) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e).with_context(|| {
+                    format!("replacing {} from {}", dest.display(), src.display())
+                });
+            }
+            return Ok(dest);
+        }
+        #[cfg(not(unix))]
         if fs::symlink_metadata(&dest).is_ok() {
             return Ok(dest);
         }
-        let src = self.cache_path(hash);
-        if executable {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&src)?.permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&src, perms)?;
-        }
         match hard_link_cas(&src, &dest) {
             Ok(()) => {}
-            Err(_) if dest.exists() => {}
+            Err(_) if dest.exists() => {
+                #[cfg(unix)]
+                if let (Ok(dest_meta), Ok(src_meta)) =
+                    (fs::symlink_metadata(&dest), fs::metadata(&src))
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if dest_meta.dev() != src_meta.dev() || dest_meta.ino() != src_meta.ino() {
+                        let tmp = self.tmp_path("pool-replace");
+                        hard_link_cas(&src, &tmp)?;
+                        if let Err(e) = fs::rename(&tmp, &dest) {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(e).with_context(|| {
+                                format!("replacing {} from {}", dest.display(), src.display())
+                            });
+                        }
+                    }
+                }
+            }
             Err(e) => {
                 return Err(e).with_context(|| {
                     format!("materialize {} from {}", dest.display(), src.display())

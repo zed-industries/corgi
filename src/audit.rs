@@ -22,14 +22,26 @@ fn is_action_key(key: &str) -> bool {
 
 fn artifacts(store: &Path) -> Result<BTreeMap<String, String>> {
     let mut artifacts = BTreeMap::new();
-    let pool = store.join("pool");
-    for entry in fs::read_dir(&pool).with_context(|| format!("reading {}", pool.display()))? {
-        let path = entry?.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+    let pool_dirs = ["pool", "pool-link", "pool-meta"];
+    for dir_name in pool_dirs {
+        let dir = store.join(dir_name);
+        if !dir.exists() {
             continue;
-        };
-        artifacts.insert(format!("pool/{name}"), crate::store::sha256_file(&path)?);
+        }
+        for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+            let path = entry?.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            artifacts.insert(
+                format!("{dir_name}/{name}"),
+                crate::store::sha256_file(&path)?,
+            );
+        }
     }
+    let pool = store.join("pool");
+    let pool_link = store.join("pool-link");
+    let pool_meta = store.join("pool-meta");
 
     let cache = store.join("cache");
     for shard in fs::read_dir(&cache).with_context(|| format!("reading {}", cache.display()))? {
@@ -65,13 +77,13 @@ fn artifacts(store: &Path) -> Result<BTreeMap<String, String>> {
             let action: CachedAction = serde_json::from_value(value)
                 .with_context(|| format!("parsing action outputs {}", record_path.display()))?;
             if !action.outputs.iter().any(|output| {
-                !output.name.ends_with(".o")
-                    && pool
-                        .join(crate::store::Store::pool_file_name(
-                            &output.name,
-                            action_key,
-                        ))
-                        .exists()
+                if output.name.ends_with(".o") {
+                    return false;
+                }
+                let pool_name = crate::store::Store::pool_file_name(&output.name, action_key);
+                pool.join(&pool_name).exists()
+                    || pool_link.join(&pool_name).exists()
+                    || pool_meta.join(&pool_name).exists()
             }) {
                 continue;
             }
@@ -144,13 +156,15 @@ pub fn audit(
             s.display()
         );
         if s.exists() {
-            let pool = s.join("pool");
-            if pool.exists() {
-                fs::remove_dir_all(&pool)
-                    .with_context(|| format!("clearing audit {}", pool.display()))?;
+            for dir_name in ["pool", "pool-link", "pool-meta"] {
+                let dir = s.join(dir_name);
+                if dir.exists() {
+                    fs::remove_dir_all(&dir)
+                        .with_context(|| format!("clearing audit {}", dir.display()))?;
+                }
+                fs::create_dir_all(&dir)
+                    .with_context(|| format!("recreating audit {}", dir.display()))?;
             }
-            fs::create_dir_all(&pool)
-                .with_context(|| format!("recreating audit {}", pool.display()))?;
             let legacy_debug = s.join("debug");
             if legacy_debug.exists() {
                 fs::remove_dir_all(&legacy_debug)

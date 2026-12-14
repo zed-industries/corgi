@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-pub const NAMESPACE: &str = "corgi/v3";
+pub const NAMESPACE: &str = "corgi/v4";
 pub const PUT_CONCURRENCY: usize = 8;
 
 /// Scale remote GET workers for network-bound R2 hydration while staying ahead
@@ -270,6 +270,12 @@ fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> Result<()> {
     check_cancelled(cancel)
 }
 
+#[derive(Debug)]
+pub enum PublishOutcome {
+    Published,
+    AlreadyExists(Vec<u8>),
+}
+
 impl Cache {
     pub fn new(config: Config) -> Result<Self> {
         validate_base_url(&config.read_url)?;
@@ -376,15 +382,79 @@ impl Cache {
         Ok(())
     }
 
-    /// Existing records are left unchanged. New records are published only
-    /// after their referenced blobs have been checked or uploaded.
+    /// Upload immutable content blobs ahead of record publication. Blobs are
+    /// content-addressed and invisible until an action record references them,
+    /// so overlapping blob upload with compilation cannot poison readers on a
+    /// failed or divergent build.
+    pub fn upload_blobs(&self, blobs: &[BlobRef<'_>], cancel: &AtomicBool) -> Result<()> {
+        check_cancelled(cancel)?;
+        let config = WriteConfig::from_env()?;
+        let hashes = blobs
+            .iter()
+            .map(|blob| {
+                validate_hash(blob.hash)?;
+                Ok(blob.hash.to_string())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for attempt in 0..3 {
+            check_cancelled(cancel)?;
+            let output = Temporary::new(&std::env::temp_dir())?;
+            match self.repair_blobs(&hashes, blobs, &output.0, &config, cancel) {
+                Err(error) if attempt < 2 && error.is::<TransientRequestFailure>() => {
+                    eprintln!("corgi warning: retrying cache publication: {error:#}");
+                    sleep_cancellable(Duration::from_millis(250 * (attempt + 1)), cancel)?;
+                }
+                result => return result,
+            }
+        }
+        unreachable!()
+    }
+
+    /// Inspect an existing action record in the write bucket without creating
+    /// or modifying anything. Returns `Ok(None)` on HTTP 404.
+    pub fn inspect_record(&self, key: &str, cancel: &AtomicBool) -> Result<Option<Vec<u8>>> {
+        check_cancelled(cancel)?;
+        validate_hash(key)?;
+        let config = WriteConfig::from_env()?;
+        let action = config.object_url(&format!("actions/{key}.json"));
+        for attempt in 0..3 {
+            check_cancelled(cancel)?;
+            let output = Temporary::new(&std::env::temp_dir())?;
+            let result = self.request(
+                "GET",
+                &action,
+                &output.0,
+                None,
+                Some(&config.credentials),
+                MAX_RECORD,
+                cancel,
+                &[],
+                RequestTimeouts::METADATA,
+            );
+            match result {
+                Ok(200) => return Ok(Some(fs::read(&output.0)?)),
+                Ok(404) => return Ok(None),
+                Ok(status) => bail!("R2 record inspection returned HTTP {status}"),
+                Err(error) if attempt < 2 && error.is::<TransientRequestFailure>() => {
+                    eprintln!("corgi warning: retrying record inspection: {error:#}");
+                    sleep_cancellable(Duration::from_millis(250 * (attempt + 1)), cancel)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!()
+    }
+
+    /// Existing records are left unchanged and returned so callers can verify
+    /// compatibility before publishing dependents. New records are published
+    /// only after their referenced blobs have been checked or uploaded.
     pub fn publish(
         &self,
         key: &str,
         record: &[u8],
         blobs: &[BlobRef<'_>],
         cancel: &AtomicBool,
-    ) -> Result<()> {
+    ) -> Result<PublishOutcome> {
         check_cancelled(cancel)?;
         validate_hash(key)?;
         ensure!(
@@ -413,7 +483,7 @@ impl Cache {
         blobs: &[BlobRef<'_>],
         config: &WriteConfig,
         cancel: &AtomicBool,
-    ) -> Result<()> {
+    ) -> Result<PublishOutcome> {
         let credentials = &config.credentials;
         let output = Temporary::new(&std::env::temp_dir())?;
         let action = config.object_url(&format!("actions/{key}.json"));
@@ -440,7 +510,17 @@ impl Cache {
                 "R2 record inspection returned HTTP {status}"
             );
             if status == 200 {
-                return Ok(());
+                let existing = fs::read(&output.0)?;
+                if let Ok(existing_hashes) = record_hashes(&existing) {
+                    let repairable: Vec<String> = existing_hashes
+                        .into_iter()
+                        .filter(|hash| blobs.iter().any(|blob| blob.hash == hash))
+                        .collect();
+                    if !repairable.is_empty() {
+                        self.repair_blobs(&repairable, blobs, &output.0, config, cancel)?;
+                    }
+                }
+                return Ok(PublishOutcome::AlreadyExists(existing));
             }
             self.repair_blobs(&record_hashes(record)?, blobs, &output.0, config, cancel)?;
             let input = Temporary::new(&std::env::temp_dir())?;
@@ -463,7 +543,7 @@ impl Cache {
                 (200..300).contains(&status),
                 "R2 record upload returned HTTP {status}"
             );
-            return Ok(());
+            return Ok(PublishOutcome::Published);
         }
         bail!("R2 record publication exceeded conditional-write retry limit")
     }

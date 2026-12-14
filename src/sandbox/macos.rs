@@ -60,7 +60,7 @@ pub fn setup_macos_sandbox(
         cargo_home: cargo_home.to_owned(),
         rustup_home: rustup_home.into(),
         store_root: store.root.clone(),
-        pool: store.root.join("pool"),
+        pool: store.root.join("pool-link"),
         runtime_paths,
         cache_directories,
     })
