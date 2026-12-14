@@ -629,11 +629,12 @@ pub struct Ctx {
     lints: Vec<LintFlags>,
     /// Clippy mode: member checked units run clippy-driver.
     clippy: bool,
-    /// clippy-driver path, identity (version + conf hash), and
-    /// the workspace clippy.toml when present.
+    /// clippy-driver path, identity (version + conf hash), resolved
+    /// `CLIPPY_CONF_DIR`, and the selected clippy.toml when present.
     clippy_driver: String,
     clippy_id: String,
     clippy_args: Vec<String>,
+    clippy_conf_dir: PathBuf,
     clippy_conf: Option<PathBuf>,
     /// Path of the cross target's std lib dir (immutable tools/
     /// entry); handed to rustc as a bare `-L`.
@@ -6540,6 +6541,7 @@ fn build_inner(
     let lints = resolve_lints(&meta)?;
     let mut clippy_driver = String::new();
     let mut clippy_id = String::new();
+    let mut clippy_conf_dir = PathBuf::from(&meta.workspace_root);
     let mut clippy_conf: Option<PathBuf> = None;
     if matches!(mode, Mode::Clippy) {
         if supplied_rust.is_some() {
@@ -6561,9 +6563,18 @@ fn build_inner(
             Command::new(&clippy_driver)
         };
         let version = capture(probe.arg("-V"), "clippy-driver -V")?;
+        if let Some(dir) = std::env::var_os("CLIPPY_CONF_DIR").filter(|value| !value.is_empty()) {
+            let path = PathBuf::from(dir);
+            let absolute = if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir()?.join(path)
+            };
+            clippy_conf_dir = fs::canonicalize(&absolute).unwrap_or(absolute);
+        }
         let mut conf_hash = String::new();
         for name in ["clippy.toml", ".clippy.toml"] {
-            let candidate = Path::new(&meta.workspace_root).join(name);
+            let candidate = clippy_conf_dir.join(name);
             if candidate.is_file() {
                 conf_hash = crate::store::sha256_file(&candidate)?;
                 clippy_conf = Some(candidate);
@@ -6787,6 +6798,7 @@ fn build_inner(
         clippy_driver,
         clippy_id,
         clippy_args,
+        clippy_conf_dir,
         clippy_conf,
         target_std_libdir,
         cfg_env_target,
@@ -11787,7 +11799,7 @@ fn compile(
         // cfg(clippy) is a documented, code-visible condition — precisely
         // why clippy artifacts live in their own key namespace.
         cmd.arg("--cfg").arg("clippy");
-        cmd.env("CLIPPY_CONF_DIR", &ctx.workspace_root);
+        cmd.env("CLIPPY_CONF_DIR", &ctx.clippy_conf_dir);
     }
     if let Some(d) = &incr_dir {
         cmd.arg(format!("-Cincremental={}", d.display()));
