@@ -305,6 +305,10 @@ pub struct WorkspaceBuildArgs {
     /// Select every workspace member
     #[arg(long, visible_alias = "all", conflicts_with_all = ["packages", "root"])]
     pub workspace: bool,
+
+    /// Exclude a workspace member from `--workspace`; may be repeated
+    #[arg(long = "exclude", value_name = "PACKAGE", requires = "workspace")]
+    pub exclude: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -346,6 +350,10 @@ pub struct TestArgs {
     /// Select every workspace member
     #[arg(long, visible_alias = "all", conflicts_with_all = ["packages", "root"])]
     pub workspace: bool,
+
+    /// Exclude a workspace member from `--workspace`; may be repeated
+    #[arg(long = "exclude", value_name = "PACKAGE", requires = "workspace")]
+    pub exclude: Vec<String>,
 
     /// Build test executables without running them
     #[arg(long)]

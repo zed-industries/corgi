@@ -733,7 +733,7 @@ impl Store {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         Store::touch_used(&hint_path);
-        let mut fresh = Hints::new();
+        let mut fresh = hints.clone();
         HINTED_DIRS.fetch_add(1, Ordering::Relaxed);
         let files = file_hashes_hinted(root, relative_paths, &hints, &mut fresh)?;
         if fresh != hints {
@@ -757,16 +757,22 @@ impl Store {
             let hinted: Option<(u64, i64, u64, String)> = fs::read(&hint_path)
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok());
-            if let Some((size, mtime, inode, hinted_hash)) = hinted {
-                if (size, mtime, inode) == key && hinted_hash == hash {
-                    return Ok(());
+            match hinted {
+                Some((size, mtime, inode, hinted_hash)) if (size, mtime, inode) == key => {
+                    if hinted_hash == hash {
+                        return Ok(());
+                    }
+                    // The destination still matches our last export of a different
+                    // blob, so overwrite without re-hashing the old file.
                 }
-            }
-            EXPORT_CHECK_BYTES.fetch_add(md.len(), Ordering::Relaxed);
-            if let Ok(existing) = sha256_file(dest) {
-                if existing == hash {
-                    self.write_export_hint(&hint_path, dest, hash);
-                    return Ok(());
+                _ => {
+                    EXPORT_CHECK_BYTES.fetch_add(md.len(), Ordering::Relaxed);
+                    if let Ok(existing) = sha256_file(dest) {
+                        if existing == hash {
+                            self.write_export_hint(&hint_path, dest, hash);
+                            return Ok(());
+                        }
+                    }
                 }
             }
         }
@@ -1677,6 +1683,57 @@ mod pool_name_tests {
             rmeta.strip_suffix(".rmeta").unwrap(),
             rlib.strip_suffix(".rlib").unwrap()
         );
+    }
+
+    #[test]
+    fn hash_file_set_cached_preserves_hints_across_subsets() {
+        let dir = std::env::temp_dir().join(format!("corgi-hint-subset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(dir.join("store")).unwrap();
+        let pkg = dir.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("a.rs"), b"fn a() {}").unwrap();
+        std::fs::write(pkg.join("b.rs"), b"fn b() {}").unwrap();
+
+        let all = vec![
+            std::path::PathBuf::from("a.rs"),
+            std::path::PathBuf::from("b.rs"),
+        ];
+        let subset = vec![std::path::PathBuf::from("a.rs")];
+
+        let first = store.hash_file_set_cached(&pkg, &all).unwrap();
+        // Querying a subset must not evict b.rs from the package's hint file.
+        store.hash_file_set_cached(&pkg, &subset).unwrap();
+        let before = super::REHASHED_FILES.load(std::sync::atomic::Ordering::Relaxed);
+        let second = store.hash_file_set_cached(&pkg, &all).unwrap();
+        let after = super::REHASHED_FILES.load(std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(first, second);
+        assert_eq!(before, after, "subset query evicted cached file hints");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_skips_rehashing_previous_exported_file_when_blob_changes() {
+        let dir = std::env::temp_dir().join(format!("corgi-export-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(dir.join("store")).unwrap();
+        let dest = dir.join("target/app");
+
+        let hash_one = store.insert_bytes(&vec![b'a'; 4096]).unwrap();
+        let hash_two = store.insert_bytes(&vec![b'b'; 8192]).unwrap();
+
+        store.export(&hash_one, &dest, false).unwrap();
+        let before = super::EXPORT_CHECK_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        store.export(&hash_two, &dest, false).unwrap();
+        let after = super::EXPORT_CHECK_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(
+            before, after,
+            "overwriting a hinted export re-hashed old bytes"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), vec![b'b'; 8192]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

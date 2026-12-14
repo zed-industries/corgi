@@ -4759,6 +4759,8 @@ pub struct BuildOpts {
     pub workspace: bool,
     /// Cargo package names selected by `-p` or `--package`.
     pub packages: Vec<String>,
+    /// Cargo package names excluded from `--workspace` by `--exclude`.
+    pub exclude: Vec<String>,
     pub features: Vec<String>,
     pub no_default_features: bool,
     pub target: Option<String>,
@@ -5112,6 +5114,8 @@ pub fn build(store: Store, dir: &Path, mut opts: BuildOpts) -> Result<()> {
     }
     opts.packages.sort();
     opts.packages.dedup();
+    opts.exclude.sort();
+    opts.exclude.dedup();
     if let Some(target_dir) = &mut opts.target_dir {
         if target_dir.is_relative() {
             *target_dir = std::env::current_dir()?.join(&*target_dir);
@@ -5224,6 +5228,7 @@ fn build_inner(
         profile,
         workspace,
         packages,
+        exclude,
         features,
         no_default_features,
         target: requested_target,
@@ -5704,8 +5709,14 @@ fn build_inner(
                     .enumerate()
                     .map(|(index, package)| (package.id.clone(), index))
                     .collect();
-                let selected =
-                    select_root_packages(&meta, &package_indices, all_roots, &packages, mode)?;
+                let selected = select_root_packages(
+                    &meta,
+                    &package_indices,
+                    all_roots,
+                    &packages,
+                    &exclude,
+                    mode,
+                )?;
                 preserve_unselected_defaults(
                     &meta,
                     resolution_roots.as_deref(),
@@ -5814,7 +5825,7 @@ fn build_inner(
     for (i, p) in meta.packages.iter().enumerate() {
         pkgs.insert(p.id.clone(), i);
     }
-    let root_packages = select_root_packages(&meta, &pkgs, all_roots, &packages, mode)?;
+    let root_packages = select_root_packages(&meta, &pkgs, all_roots, &packages, &exclude, mode)?;
     let ug: meta::UnitGraph = serde_json::from_str(&ug_json).context("parsing unit-graph")?;
     let targets_without_harness = targets_without_harness(&meta)?;
     let mut units =
@@ -7157,19 +7168,17 @@ fn select_root_packages(
     package_indices: &HashMap<String, usize>,
     workspace: bool,
     selected_packages: &[String],
+    excluded_packages: &[String],
     mode: Mode,
 ) -> Result<Option<BTreeSet<usize>>> {
-    if workspace {
-        return Ok(None);
-    }
-    if !selected_packages.is_empty() {
+    let resolve_workspace_members = |names: &[String]| -> Result<BTreeSet<usize>> {
         let workspace_members: BTreeSet<&str> = metadata
             .workspace_members
             .iter()
             .map(String::as_str)
             .collect();
-        let mut selected_indices = BTreeSet::new();
-        for package in selected_packages {
+        let mut indices = BTreeSet::new();
+        for package in names {
             let matches: Vec<usize> = metadata
                 .packages
                 .iter()
@@ -7181,13 +7190,29 @@ fn select_root_packages(
                 .collect();
             match matches.as_slice() {
                 [index] => {
-                    selected_indices.insert(*index);
+                    indices.insert(*index);
                 }
                 [] => bail!("package `{package}` is not a workspace member"),
                 _ => bail!("package specification `{package}` is ambiguous"),
             }
         }
-        return Ok(Some(selected_indices));
+        Ok(indices)
+    };
+    if workspace {
+        if excluded_packages.is_empty() {
+            return Ok(None);
+        }
+        let excluded = resolve_workspace_members(excluded_packages)?;
+        let remaining: BTreeSet<usize> = metadata
+            .workspace_members
+            .iter()
+            .filter_map(|id| package_indices.get(id).copied())
+            .filter(|index| !excluded.contains(index))
+            .collect();
+        return Ok(Some(remaining));
+    }
+    if !selected_packages.is_empty() {
+        return Ok(Some(resolve_workspace_members(selected_packages)?));
     }
     if let Some(root_id) = &metadata.resolve.root {
         return package_indices
@@ -9166,8 +9191,7 @@ fn schedule(
         .map(|index| {
             (cfg!(unix)
                 && ctx.remote_reads_enabled()
-                && !matches!(ctx.units[index].kind, Kind::Bsr | Kind::TestRun)
-                && !is_pipelined(ctx, index))
+                && !matches!(ctx.units[index].kind, Kind::TestRun))
             .then(compiler_race::Race::default)
         })
         .collect();
@@ -9195,6 +9219,7 @@ fn schedule(
         .collect();
     // Called from inside a running rustc the moment its rmeta lands.
     let fire_meta = |idx: usize, m: MetaOut| {
+        cancel_downloads[idx].store(true, Relaxed);
         let _ = metas[idx].set(m);
         if meta_fired[idx].swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
@@ -9381,19 +9406,24 @@ fn schedule(
         ctx.report
             .update(|report| report.remote_downloads.push(download));
     };
+    let (urgent_downloads, urgent_downloads_rx) = std::sync::mpsc::channel::<usize>();
     std::thread::scope(|scope| {
         if !requests.is_empty() {
             scope.spawn(|| {
                 downloads::run(
                     ctx,
                     requests,
+                    urgent_downloads_rx,
                     &cancel,
                     &cancel_downloads,
                     |index| {
                         let st = state.lock().unwrap();
                         st.wanted[index]
                             && results[index].get().is_none()
-                            && (!st.started[index] || compiler_races[index].is_some())
+                            && (!st.started[index]
+                                || compiler_races[index]
+                                    .as_ref()
+                                    .is_some_and(|race| !race.is_local()))
                     },
                     |index, fetched, download| {
                         let record = match fetched {
@@ -9482,6 +9512,8 @@ fn schedule(
                             st.started[i] = true;
                             if compiler_races[i].is_none() {
                                 cancel_downloads[i].store(true, Relaxed);
+                            } else {
+                                let _ = urgent_downloads.send(i);
                             }
                             st.in_flight += 1;
                             break i;
@@ -9833,6 +9865,9 @@ fn run_unit(
     }
     if let Some(candidate) = &candidate {
         if let Some(result) = lookup_cached_unit(ctx, idx, candidate.clone(), "found_after_wait")? {
+            if let Some(race) = race {
+                race.commit_local()?;
+            }
             return Ok(result);
         }
         if matches!(candidate.resolution, KeyResolution::RegistryStatic) {
@@ -9851,6 +9886,7 @@ fn run_unit(
             idx,
             results,
             candidate.context("build-script action identity missing")?,
+            race,
         ),
         _ => compile(ctx, idx, results, metas, fire_meta, execution_spec, race),
     }?;
@@ -9967,12 +10003,13 @@ fn run_rustc_streaming(
     ctx: &Ctx,
     cmd: &mut Command,
     uidx: usize,
-    pkg_name: &str,
     finalize_action: &(dyn Fn() -> Result<Arc<ResolvedAction>> + Sync),
     fire_meta: &(dyn Fn(usize, MetaOut) + Sync),
+    race: Option<&compiler_race::Race>,
     stderr_path: &Path,
 ) -> Result<(bool, String, Option<Arc<ResolvedAction>>)> {
     use std::io::BufRead;
+    let pkg_name = &ctx.meta.packages[ctx.units[uidx].pkg].name;
     let mut rendered = String::new();
     let mut resolved_action = None;
     let mut process_line = |line: String| -> Result<()> {
@@ -9982,6 +10019,9 @@ fn run_rustc_streaming(
                 let emit = v.get("emit").and_then(|e| e.as_str());
                 if let (Some(path), Some("metadata")) = (artifact, emit) {
                     let action = finalize_action()?;
+                    if let Some(race) = race {
+                        race.commit_local()?;
+                    }
                     let bytes = fs::read(path).with_context(|| format!("reading rmeta {path}"))?;
                     let hash = ctx.store.insert_bytes(&bytes)?;
                     let file = Path::new(path)
@@ -10029,6 +10069,9 @@ fn run_rustc_streaming(
             &ctx.jobserver,
             || {
                 ctx.check_action_needed(uidx)?;
+                if let Some(race) = race {
+                    race.check()?;
+                }
                 poll()
             },
             stderr_path,
@@ -10172,7 +10215,7 @@ mod run_selection_tests {
             .collect::<HashMap<_, _>>();
 
         let selected =
-            select_root_packages(&metadata, &package_indices, false, &[], Mode::Run).unwrap();
+            select_root_packages(&metadata, &package_indices, false, &[], &[], Mode::Run).unwrap();
 
         assert_eq!(
             selected
@@ -10204,6 +10247,7 @@ mod run_selection_tests {
             &package_indices,
             false,
             &["helper".to_string()],
+            &[],
             Mode::Run,
         )
         .unwrap();
@@ -10233,6 +10277,7 @@ mod run_selection_tests {
                 "delta".to_string(),
                 "helper".to_string(),
             ],
+            &[],
             Mode::Build,
         )
         .unwrap();
@@ -10258,13 +10303,52 @@ mod run_selection_tests {
 
         for mode in [Mode::Build, Mode::Test] {
             let selected =
-                select_root_packages(&metadata, &package_indices, false, &[], mode).unwrap();
+                select_root_packages(&metadata, &package_indices, false, &[], &[], mode).unwrap();
 
             assert_eq!(
                 selected.unwrap().iter().copied().collect::<Vec<_>>(),
                 vec![0, 1]
             );
         }
+    }
+
+    #[test]
+    fn workspace_exclude_omits_named_members_and_rejects_unknown_packages() {
+        let metadata = metadata();
+        let package_indices = metadata
+            .packages
+            .iter()
+            .enumerate()
+            .map(|(index, package)| (package.id.clone(), index))
+            .collect::<HashMap<_, _>>();
+
+        let selected = select_root_packages(
+            &metadata,
+            &package_indices,
+            true,
+            &[],
+            &["helper".to_string()],
+            Mode::Build,
+        )
+        .unwrap();
+        assert_eq!(
+            selected.unwrap().iter().copied().collect::<Vec<_>>(),
+            vec![0]
+        );
+
+        let error = select_root_packages(
+            &metadata,
+            &package_indices,
+            true,
+            &[],
+            &["missing".to_string()],
+            Mode::Build,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not a workspace member"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -11102,9 +11186,9 @@ fn compile(
             ctx,
             &mut cmd,
             uidx,
-            &pkg.name,
             &finalize_action,
             fire_meta,
+            race,
             &scratch.join("compiler.stderr"),
         )?
     } else if ctx.remote_reads_enabled() {
@@ -11404,6 +11488,7 @@ fn run_build_script(
     uidx: usize,
     results: &[OnceLock<UnitResult>],
     action: Arc<ResolvedAction>,
+    race: Option<&compiler_race::Race>,
 ) -> Result<UnitResult> {
     let unit = &ctx.units[uidx];
     let pkg = &ctx.meta.packages[unit.pkg];
@@ -11458,6 +11543,9 @@ fn run_build_script(
     let lock_file = fs::File::create(ctx.store.root.join("outdirs").join(format!("{key}.lock")))?;
     loop {
         ctx.check_action_needed(uidx)?;
+        if let Some(race) = race {
+            race.check()?;
+        }
         match lock_file.try_lock() {
             Ok(()) => break,
             Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
@@ -11470,6 +11558,9 @@ fn run_build_script(
     // lock is also the restoration lock, so restore without trying to acquire
     // it recursively.
     if let Some(result) = lookup_cached_unit(ctx, uidx, action.clone(), "found_after_wait")? {
+        if let Some(race) = race {
+            race.commit_local()?;
+        }
         ctx.restore_out_dir_locked(
             &key,
             result
@@ -11553,7 +11644,13 @@ fn run_build_script(
         let (success, stderr) = compiler_race::run(
             &mut cmd,
             &ctx.jobserver,
-            || ctx.check_action_needed(uidx),
+            || {
+                ctx.check_action_needed(uidx)?;
+                if let Some(race) = race {
+                    race.check()?;
+                }
+                Ok(())
+            },
             &scratch.join("build-script.stderr"),
         )?;
         (
@@ -11601,6 +11698,9 @@ fn run_build_script(
     // CAS installation does not reread them.
     let archive_started = Instant::now();
     ctx.check_action_needed(uidx)?;
+    if let Some(race) = race {
+        race.check()?;
+    }
     let allowed_external_roots = ctx.build_script_archive_roots(uidx)?;
     let out_dir = archive_out_dir(
         &ctx.store,
@@ -11617,6 +11717,9 @@ fn run_build_script(
         out_dir: Some(out_dir),
         test_result: None,
     };
+    if let Some(race) = race {
+        race.commit_local()?;
+    }
     // Commit order: archive, sentinel (local OUT_DIR complete), then action
     // record (saved by run_unit). A crash before the record leaves only reclaimable CAS/local
     // state; a missing local directory after commit is restored from tar.

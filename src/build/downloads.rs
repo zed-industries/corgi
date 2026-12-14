@@ -1,4 +1,4 @@
-//! One priority queue shares four GET workers between records and their blobs.
+//! One priority queue shares concurrent GET workers between records and their blobs.
 //!
 //! Only the coordinator owns queue and completion state. Workers perform one
 //! transfer at a time; matching records insert their blobs at the same priority.
@@ -34,6 +34,7 @@ struct Pending {
 pub(super) fn run(
     ctx: &Ctx,
     requests: VecDeque<usize>,
+    urgent: mpsc::Receiver<usize>,
     cancel: &AtomicBool,
     cancel_units: &[AtomicBool],
     wanted: impl Fn(usize) -> bool,
@@ -52,17 +53,19 @@ pub(super) fn run(
         .map(|(priority, index)| {
             let key = ctx.remote_keys[index].clone();
             Job {
-                priority,
+                priority: priority + 1,
                 index,
                 kind: JobKind::Record { key },
             }
         })
         .collect();
+    let mut urgent_units = vec![false; ctx.units.len()];
     let mut pending: Vec<Option<Pending>> = (0..ctx.units.len()).map(|_| None).collect();
     std::thread::scope(|scope| {
         let (finished, completions) = mpsc::channel();
         let mut workers = Vec::new();
-        for worker in 0..crate::remote::GET_CONCURRENCY {
+        let worker_count = crate::remote::get_concurrency().min(queue.len());
+        for worker in 0..worker_count {
             let (sender, jobs) = mpsc::channel::<(Job, u64)>();
             workers.push(sender);
             let finished = finished.clone();
@@ -84,6 +87,12 @@ pub(super) fn run(
         }
         let mut idle: Vec<_> = (0..workers.len()).collect();
         loop {
+            for index in urgent.try_iter() {
+                if !urgent_units[index] {
+                    urgent_units[index] = true;
+                    promote_urgent(&mut queue, index);
+                }
+            }
             while !idle.is_empty() && !queue.is_empty() && !cancel.load(Relaxed) {
                 let job = queue.pop_front().unwrap();
                 if matches!(job.kind, JobKind::Blob(_)) && pending[job.index].is_none() {
@@ -150,15 +159,16 @@ pub(super) fn run(
                                 continue;
                             }
                         };
+                    let blob_priority = if urgent_units[index] { 0 } else { job.priority };
                     let position = queue
                         .iter()
-                        .position(|queued| queued.priority > job.priority)
+                        .position(|queued| queued.priority > blob_priority)
                         .unwrap_or(queue.len());
                     for hash in record.blobs.iter().rev() {
                         queue.insert(
                             position,
                             Job {
-                                priority: job.priority,
+                                priority: blob_priority,
                                 index,
                                 kind: JobKind::Blob(hash.clone()),
                             },
@@ -230,4 +240,67 @@ fn finish_artifact(
         cancel_units[index].store(true, Relaxed);
     }
     completed(index, result.map(|()| Some(action.record)), action.download);
+}
+
+/// Move queued jobs for an actively-executing unit ahead of background top-down
+/// fetches so a remote hit can supersede local work promptly.
+fn promote_urgent(queue: &mut VecDeque<Job>, index: usize) {
+    let mut promoted = Vec::new();
+    let mut i = 0;
+    while i < queue.len() {
+        if queue[i].index == index && queue[i].priority > 0 {
+            let mut job = queue.remove(i).unwrap();
+            job.priority = 0;
+            promoted.push(job);
+        } else {
+            i += 1;
+        }
+    }
+    if promoted.is_empty() {
+        return;
+    }
+    let position = queue
+        .iter()
+        .position(|queued| queued.priority > 0)
+        .unwrap_or(queue.len());
+    for job in promoted.into_iter().rev() {
+        queue.insert(position, job);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn promote_urgent_moves_unit_ahead_of_background_jobs() {
+        let mut queue = VecDeque::from([
+            Job {
+                priority: 0,
+                index: 10,
+                kind: JobKind::Blob("existing-urgent".into()),
+            },
+            Job {
+                priority: 1,
+                index: 1,
+                kind: JobKind::Record { key: "k1".into() },
+            },
+            Job {
+                priority: 2,
+                index: 2,
+                kind: JobKind::Record { key: "k2".into() },
+            },
+            Job {
+                priority: 3,
+                index: 3,
+                kind: JobKind::Record { key: "k3".into() },
+            },
+        ]);
+
+        promote_urgent(&mut queue, 3);
+
+        let order: Vec<(usize, usize)> =
+            queue.iter().map(|job| (job.priority, job.index)).collect();
+        assert_eq!(order, vec![(0, 10), (0, 3), (1, 1), (2, 2)]);
+    }
 }

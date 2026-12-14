@@ -1,8 +1,9 @@
-//! Arbitration and process cleanup for compilers racing a verified remote result.
+//! Arbitration and process cleanup for actions racing a verified remote result.
 //!
-//! The compiler worker owns installation of a remote winner, so publication
-//! cannot overlap local ingestion. Pipelined producers do not use this path:
-//! consumers may already hold their metadata.
+//! The executing worker owns installation of a remote winner, so publication
+//! cannot overlap local ingestion. Pipelined producers commit local before
+//! publishing metadata, so a remote winner can supersede them only before any
+//! consumer observes their `.rmeta`.
 
 use super::remote_cache::Record;
 use crate::report::RemoteDownload;
@@ -52,6 +53,10 @@ impl Race {
         }
         *state = State::Local;
         Ok(())
+    }
+
+    pub(super) fn is_local(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), State::Local)
     }
 
     pub(super) fn finish(&self) -> Option<(Record, RemoteDownload)> {

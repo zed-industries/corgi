@@ -21,8 +21,18 @@ use std::{
 };
 
 pub const NAMESPACE: &str = "corgi/v3";
-pub const GET_CONCURRENCY: usize = 4;
 pub const PUT_CONCURRENCY: usize = 8;
+
+/// Scale remote GET workers for network-bound R2 hydration while staying ahead
+/// of local compiler threads.
+pub fn get_concurrency() -> usize {
+    let parallelism = std::thread::available_parallelism().map_or(8, usize::from);
+    get_concurrency_for_parallelism(parallelism)
+}
+
+fn get_concurrency_for_parallelism(parallelism: usize) -> usize {
+    parallelism.saturating_mul(2).clamp(16, 32)
+}
 pub const DEFAULT_MAX_EXECUTABLE_BYTES: u64 = 32 * 1024 * 1024;
 const BLOB_ZSTD_LEVEL: i32 = 3;
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
@@ -1197,7 +1207,67 @@ fn ensure_macos_cache_path(path: &Path) -> Result<()> {
         path.display()
     );
     Temporary::new(path).with_context(|| format!("{} must be writable", path.display()))?;
+    let default_cargo_home = Path::new("/Users/Shared/corgi/cargo-home");
+    match seed_macos_cargo_home(default_cargo_home, path) {
+        Ok(true) => eprintln!(
+            "Seeded {} from {} via APFS clone",
+            path.join("cargo-home").display(),
+            default_cargo_home.display()
+        ),
+        Ok(false) => {}
+        Err(error) => eprintln!(
+            "Note: skipped cloning {} into {}: {error}",
+            default_cargo_home.display(),
+            path.display()
+        ),
+    }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn seed_macos_cargo_home(source: &Path, destination_store: &Path) -> Result<bool> {
+    let target = destination_store.join("cargo-home");
+    if target.exists() || !source.is_dir() {
+        return Ok(false);
+    }
+    let canonical_source = fs::canonicalize(source)?;
+    let canonical_destination = fs::canonicalize(destination_store)?;
+    if canonical_source == canonical_destination.join("cargo-home") {
+        return Ok(false);
+    }
+    static NEXT_SEED: AtomicU64 = AtomicU64::new(0);
+    let staging = destination_store.join(format!(
+        ".cargo-home-seed-{}-{}",
+        std::process::id(),
+        NEXT_SEED.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&staging);
+    let output = std::process::Command::new("cp")
+        .args(["-Rc", "--"])
+        .arg(&canonical_source)
+        .arg(&staging)
+        .output()
+        .context("starting cp -Rc to clone existing cargo-home")?;
+    if !output.status.success() {
+        let _ = fs::remove_dir_all(&staging);
+        bail!(
+            "cp -Rc failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    match fs::rename(&staging, &target) {
+        Ok(()) => Ok(true),
+        Err(_) if target.exists() => {
+            let _ = fs::remove_dir_all(&staging);
+            Ok(false)
+        }
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            Err(error)
+                .with_context(|| format!("moving cloned cargo-home into {}", target.display()))
+        }
+    }
 }
 
 fn curl_config_escape(value: &[u8]) -> Vec<u8> {

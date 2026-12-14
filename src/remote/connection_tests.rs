@@ -397,6 +397,50 @@ fn concurrent_publish_deduplicates_shared_blob_head_and_put() {
     );
 }
 
+#[test]
+fn get_concurrency_scales_with_parallelism_and_clamps() {
+    assert_eq!(super::get_concurrency_for_parallelism(2), 16);
+    assert_eq!(super::get_concurrency_for_parallelism(4), 16);
+    assert_eq!(super::get_concurrency_for_parallelism(12), 24);
+    assert_eq!(super::get_concurrency_for_parallelism(16), 32);
+    assert_eq!(super::get_concurrency_for_parallelism(64), 32);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seed_macos_cargo_home_clones_into_empty_store_and_preserves_existing() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("corgi-seed-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let source = root.join("old/cargo-home");
+    let destination = root.join("new");
+    fs::create_dir_all(source.join("git")).unwrap();
+    fs::write(source.join("git/marker"), b"seeded").unwrap();
+    fs::create_dir_all(&destination).unwrap();
+
+    assert!(super::seed_macos_cargo_home(&source, &destination).unwrap());
+    assert_eq!(
+        fs::read(destination.join("cargo-home/git/marker")).unwrap(),
+        b"seeded"
+    );
+
+    // Existing cargo-home is left untouched on subsequent setup runs.
+    fs::write(destination.join("cargo-home/git/marker"), b"keep").unwrap();
+    assert!(!super::seed_macos_cargo_home(&source, &destination).unwrap());
+    assert_eq!(
+        fs::read(destination.join("cargo-home/git/marker")).unwrap(),
+        b"keep"
+    );
+
+    // Missing source is a clean no-op.
+    let empty_destination = root.join("empty");
+    fs::create_dir_all(&empty_destination).unwrap();
+    assert!(!super::seed_macos_cargo_home(&root.join("missing"), &empty_destination).unwrap());
+    assert!(!empty_destination.join("cargo-home").exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn serve_two_requests(signed: bool) -> (String, thread::JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/bucket", listener.local_addr().unwrap());
