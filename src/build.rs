@@ -709,12 +709,27 @@ struct ManagedDarwinToolchain {
     libclang_path: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnvironmentPurpose {
+    /// Stable logical wrapper paths keyed only on toolchain identity, so
+    /// upgrading Corgi preserves cached build-script outputs.
+    ActionKey,
+    /// Real on-disk wrapper directories containing the running Corgi binary.
+    Execution,
+}
+
 impl ManagedDarwinToolchain {
-    fn build_script_environment(&self, platform: &str, host: &str) -> Vec<(String, String)> {
+    fn build_script_environment(
+        &self,
+        platform: &str,
+        host: &str,
+        purpose: EnvironmentPurpose,
+    ) -> Vec<(String, String)> {
         let mut environment = Vec::new();
         for runtime in &self.runtimes {
+            let directory = runtime.env_directory(purpose);
             if runtime.platform == platform {
-                environment.extend(runtime.environment());
+                environment.extend(runtime.environment_for(directory));
             }
             for (variable, tool) in [
                 ("CC", "cc"),
@@ -722,7 +737,7 @@ impl ManagedDarwinToolchain {
                 ("AR", "ar"),
                 ("RANLIB", "ranlib"),
             ] {
-                let path = runtime.directory.join(tool).display().to_string();
+                let path = directory.join(tool).display().to_string();
                 environment.push((
                     format!("{variable}_{}", runtime.platform.replace('-', "_")),
                     path.clone(),
@@ -742,31 +757,36 @@ impl ManagedDarwinToolchain {
 
 #[derive(Clone)]
 struct ZigRuntime {
+    directory: PathBuf,
+    logical_directory: PathBuf,
     cc: PathBuf,
-    cxx: PathBuf,
-    ar: PathBuf,
-    ranlib: PathBuf,
-    pkg_config: PathBuf,
     /// Header search flags that make bindgen parse the headers Zig compiles
     /// against; None for targets without them.
     bindgen_args: Option<String>,
-    cmake_toolchain: PathBuf,
     use_zig_as_rust_linker: bool,
     identity: String,
 }
 
 impl ZigRuntime {
-    fn build_script_environment(&self) -> Vec<(String, String)> {
+    fn env_directory(&self, purpose: EnvironmentPurpose) -> &Path {
+        match purpose {
+            EnvironmentPurpose::ActionKey => &self.logical_directory,
+            EnvironmentPurpose::Execution => &self.directory,
+        }
+    }
+
+    fn build_script_environment(&self, purpose: EnvironmentPurpose) -> Vec<(String, String)> {
+        let directory = self.env_directory(purpose);
         let mut environment = Vec::new();
-        for (name, path) in [
-            ("CC", &self.cc),
-            ("CXX", &self.cxx),
-            ("AR", &self.ar),
-            ("RANLIB", &self.ranlib),
-            ("PKG_CONFIG", &self.pkg_config),
-            ("CMAKE_TOOLCHAIN_FILE", &self.cmake_toolchain),
+        for (name, file) in [
+            ("CC", "cc"),
+            ("CXX", "c++"),
+            ("AR", "ar"),
+            ("RANLIB", "ranlib"),
+            ("PKG_CONFIG", crate::pkg_config::EXECUTABLE),
+            ("CMAKE_TOOLCHAIN_FILE", "toolchain.cmake"),
         ] {
-            environment.push((name.into(), path.display().to_string()));
+            environment.push((name.into(), directory.join(file).display().to_string()));
         }
         if let Some(arguments) = &self.bindgen_args {
             environment.push(("BINDGEN_EXTRA_CLANG_ARGS".into(), arguments.clone()));
@@ -778,17 +798,29 @@ impl ZigRuntime {
 struct MacosRuntime {
     platform: String,
     directory: PathBuf,
+    logical_directory: PathBuf,
     config: crate::macos::DriverConfig,
     bindgen_args: String,
     identity: String,
 }
 
 impl MacosRuntime {
+    fn env_directory(&self, purpose: EnvironmentPurpose) -> &Path {
+        match purpose {
+            EnvironmentPurpose::ActionKey => &self.logical_directory,
+            EnvironmentPurpose::Execution => &self.directory,
+        }
+    }
+
     fn environment(&self) -> Vec<(String, String)> {
+        self.environment_for(&self.directory)
+    }
+
+    fn environment_for(&self, directory: &Path) -> Vec<(String, String)> {
         let mut environment = vec![
             (
                 "PATH".into(),
-                format!("{}:/usr/bin:/bin", self.directory.display()),
+                format!("{}:/usr/bin:/bin", directory.display()),
             ),
             ("SDKROOT".into(), self.config.sdk.display().to_string()),
             (
@@ -803,10 +835,7 @@ impl MacosRuntime {
             ("AR", "ar"),
             ("RANLIB", "ranlib"),
         ] {
-            environment.push((
-                variable.into(),
-                self.directory.join(tool).display().to_string(),
-            ));
+            environment.push((variable.into(), directory.join(tool).display().to_string()));
         }
         environment
     }
@@ -1808,7 +1837,7 @@ fn compute_action_plans(ctx: &Ctx) -> Result<Vec<ActionPlan>> {
             )
         } else if matches!(unit.kind, Kind::Bsr) {
             let (environment, declared_environment, visible_tools) =
-                build_script_environment(ctx, unit, package);
+                build_script_environment(ctx, unit, package, EnvironmentPurpose::ActionKey);
             let mut tools = visible_tools
                 .into_iter()
                 .map(|tool| PlannedTool {
@@ -3042,6 +3071,16 @@ fn wrapper_identity(tool_version: &str, settings: impl Serialize) -> Result<Stri
     Ok(sha256_hex(&serde_json::to_vec(&(tool_version, settings))?))
 }
 
+/// Logical wrapper directory keyed only on `identity` (excluding the Corgi
+/// binary hash), used in build-script action keys so upgrading Corgi preserves
+/// cached artifacts across local stores and remote caches.
+fn logical_wrapper_directory(store: &Store, prefix: &str, identity: &str) -> PathBuf {
+    store
+        .root
+        .join("tools")
+        .join(format!("{prefix}-{}", &identity[..16]))
+}
+
 /// Locate the wrapper directory for `identity` and the running Corgi binary.
 ///
 /// Wrappers run a copy of the Corgi binary that installed them. Builds of the
@@ -3137,6 +3176,7 @@ fn ensure_macos(
         ),
     )?;
     let directory = wrapper_directory(store, "macos-wrappers", &identity)?;
+    let logical_directory = logical_wrapper_directory(store, "macos-wrappers", &identity);
     if !directory.join(crate::macos::CONFIG_FILE).exists() {
         let staging = store.tmp_path("macos-wrappers");
         fs::create_dir_all(&staging)?;
@@ -3158,6 +3198,7 @@ fn ensure_macos(
     Ok(MacosRuntime {
         platform: platform.into(),
         directory,
+        logical_directory,
         config,
         bindgen_args,
         identity,
@@ -3332,14 +3373,12 @@ fn ensure_zig(
                 .collect::<Vec<_>>()
                 .join(" ")
         });
+    let logical_directory = logical_wrapper_directory(store, "zig-wrappers", &wrapper_identity);
     Ok(ZigRuntime {
         cc: wrapper_dir.join("cc"),
-        cxx: wrapper_dir.join("c++"),
-        ar: wrapper_dir.join("ar"),
-        ranlib: wrapper_dir.join("ranlib"),
-        pkg_config: wrapper_dir.join(crate::pkg_config::EXECUTABLE),
+        directory: wrapper_dir,
+        logical_directory,
         bindgen_args,
-        cmake_toolchain: wrapper_dir.join("toolchain.cmake"),
         use_zig_as_rust_linker: target.use_zig_as_rust_linker,
         identity: wrapper_identity,
     })
@@ -5860,7 +5899,7 @@ fn build_inner(
         })
         .map(|package| &meta.packages[*package])
         .collect::<Vec<_>>();
-    if !unmatched_packages.is_empty() {
+    if !all_roots && !unmatched_packages.is_empty() {
         let details = unmatched_packages
             .iter()
             .map(|package| {
@@ -11349,6 +11388,7 @@ fn build_script_environment<'a>(
     ctx: &'a Ctx,
     unit: &Unit,
     pkg: &Package,
+    purpose: EnvironmentPurpose,
 ) -> BuildScriptEnvironment<'a> {
     let mut env = ctx.pkg_env(pkg);
     let mut declared_environment = ctx.config_env.clone();
@@ -11378,10 +11418,10 @@ fn build_script_environment<'a>(
     env.push(("RUSTDOC".into(), "rustdoc".into()));
     env.push(("CARGO".into(), ctx.cargo.clone()));
     if let ResolvedToolchain::ManagedDarwin(managed) = &ctx.toolchain {
-        env.extend(managed.build_script_environment(&platform, &ctx.host));
+        env.extend(managed.build_script_environment(&platform, &ctx.host, purpose));
     }
     if let Some(runtime) = ctx.toolchain.linux_runtime() {
-        env.extend(runtime.build_script_environment());
+        env.extend(runtime.build_script_environment(purpose));
         if let ResolvedToolchain::ManagedLinux {
             libclang_path: Some(path),
             ..
@@ -11410,22 +11450,24 @@ fn build_script_environment<'a>(
     env.extend(ctx.config_env.iter().cloned());
     if let Some((zig, target)) = target_zig {
         env.retain(|(name, _)| name != "BINDGEN_EXTRA_CLANG_ARGS");
-        env.extend(zig.build_script_environment());
+        env.extend(zig.build_script_environment(purpose));
+        let directory = zig.env_directory(purpose);
         let target_environment = target.replace('-', "_");
-        for (name, value) in [
-            (format!("CC_{target_environment}"), &zig.cc),
-            (format!("CXX_{target_environment}"), &zig.cxx),
-            (format!("AR_{target_environment}"), &zig.ar),
-            (format!("RANLIB_{target_environment}"), &zig.ranlib),
+        for (name, file) in [
+            (format!("CC_{target_environment}"), "cc"),
+            (format!("CXX_{target_environment}"), "c++"),
+            (format!("AR_{target_environment}"), "ar"),
+            (format!("RANLIB_{target_environment}"), "ranlib"),
         ] {
-            env.push((name, value.display().to_string()));
+            env.push((name, directory.join(file).display().to_string()));
         }
+        let cmake_toolchain = directory.join("toolchain.cmake").display().to_string();
         for name in [
             "CMAKE_TOOLCHAIN_FILE",
             "TARGET_CMAKE_TOOLCHAIN_FILE",
             &format!("CMAKE_TOOLCHAIN_FILE_{target_environment}"),
         ] {
-            env.push((name.to_string(), zig.cmake_toolchain.display().to_string()));
+            env.push((name.to_string(), cmake_toolchain.clone()));
         }
     }
     // Cargo hands build scripts the rustflags of the unit they configure,
@@ -11493,7 +11535,7 @@ fn run_build_script(
     let unit = &ctx.units[uidx];
     let pkg = &ctx.meta.packages[unit.pkg];
     let pkg_root = pkg.root();
-    let ActionSpec::BuildScriptRun(spec) = &action.spec else {
+    let ActionSpec::BuildScriptRun(_) = &action.spec else {
         bail!("build-script action expected");
     };
 
@@ -11524,7 +11566,8 @@ fn run_build_script(
     }
     let script = script.context("build script binary missing")?;
 
-    let (_, _, visible_tools) = build_script_environment(ctx, unit, pkg);
+    let (runtime_environment, _, visible_tools) =
+        build_script_environment(ctx, unit, pkg, EnvironmentPurpose::Execution);
     dep_env.sort();
 
     let mut phases = Phases::default();
@@ -11611,12 +11654,11 @@ fn run_build_script(
     for (k, v) in &ctx.base_env {
         cmd.env(k, v);
     }
-    for (k, v) in &spec.environment {
+    for (k, v) in &runtime_environment {
         cmd.env(k, v);
     }
-    if let Some(shims) = ensure_tool_shims(&ctx.store, &visible_tools, &spec.environment)? {
-        let path = spec
-            .environment
+    if let Some(shims) = ensure_tool_shims(&ctx.store, &visible_tools, &runtime_environment)? {
+        let path = runtime_environment
             .iter()
             .rev()
             .find(|(name, _)| name == "PATH")
@@ -11982,8 +12024,8 @@ fn raise_file_descriptor_limit() -> Result<()> {
 #[cfg(test)]
 mod build_platform_tests {
     use super::{
-        configure_darwin_link_output, is_apple_target, HostPlatform, MacosRuntime,
-        ManagedDarwinToolchain, NativeToolchain, ResolvedToolchain,
+        configure_darwin_link_output, is_apple_target, EnvironmentPurpose, HostPlatform,
+        MacosRuntime, ManagedDarwinToolchain, NativeToolchain, ResolvedToolchain,
     };
     use std::{path::Path, process::Command};
 
@@ -12062,7 +12104,7 @@ mod build_platform_tests {
         };
         for (platform, directory) in [(host, "/host"), (target, "/target")] {
             let environment = managed
-                .build_script_environment(platform, host)
+                .build_script_environment(platform, host, EnvironmentPurpose::Execution)
                 .into_iter()
                 .collect::<std::collections::BTreeMap<_, _>>();
             assert_eq!(environment["CC"], format!("{directory}/cc"));
@@ -12072,7 +12114,11 @@ mod build_platform_tests {
             assert_eq!(environment["CC_x86_64_apple_darwin"], "/target/cc");
             assert_eq!(environment["LIBCLANG_PATH"], "/llvm/lib");
         }
-        let environment = managed.build_script_environment("x86_64-unknown-linux-gnu", host);
+        let environment = managed.build_script_environment(
+            "x86_64-unknown-linux-gnu",
+            host,
+            EnvironmentPurpose::Execution,
+        );
         assert!(!environment
             .iter()
             .any(|(name, _)| matches!(name.as_str(), "CC" | "SDKROOT" | "PATH")));
@@ -12140,11 +12186,47 @@ mod build_platform_tests {
         assert_eq!(report.sdk, "supplied toolchain inputs closure-hash");
     }
 
+    #[test]
+    fn managed_darwin_action_key_environment_ignores_driver_directory_hash() {
+        let host = "aarch64-apple-darwin";
+        let mut runtime_v1 = darwin_runtime(host, "/store/tools/macos-wrappers-binary-v1");
+        runtime_v1.logical_directory = "/store/tools/macos-wrappers-logical".into();
+        runtime_v1.config.sdk = "/store/tools/macos-sdk".into();
+        let mut runtime_v2 = darwin_runtime(host, "/store/tools/macos-wrappers-binary-v2");
+        runtime_v2.logical_directory = "/store/tools/macos-wrappers-logical".into();
+        runtime_v2.config.sdk = "/store/tools/macos-sdk".into();
+
+        let v1 = ManagedDarwinToolchain {
+            runtimes: vec![runtime_v1],
+            libclang_path: None,
+        };
+        let v2 = ManagedDarwinToolchain {
+            runtimes: vec![runtime_v2],
+            libclang_path: None,
+        };
+
+        assert_eq!(
+            v1.build_script_environment(host, host, EnvironmentPurpose::ActionKey),
+            v2.build_script_environment(host, host, EnvironmentPurpose::ActionKey),
+        );
+        let exec_v1: std::collections::BTreeMap<_, _> = v1
+            .build_script_environment(host, host, EnvironmentPurpose::Execution)
+            .into_iter()
+            .collect();
+        let exec_v2: std::collections::BTreeMap<_, _> = v2
+            .build_script_environment(host, host, EnvironmentPurpose::Execution)
+            .into_iter()
+            .collect();
+        assert_eq!(exec_v1["CC"], "/store/tools/macos-wrappers-binary-v1/cc");
+        assert_eq!(exec_v2["CC"], "/store/tools/macos-wrappers-binary-v2/cc");
+    }
+
     fn darwin_runtime(platform: &str, directory: &str) -> MacosRuntime {
         let directory = Path::new(directory);
         MacosRuntime {
             platform: platform.into(),
             directory: directory.into(),
+            logical_directory: directory.into(),
             config: crate::macos::DriverConfig {
                 zig: "/zig".into(),
                 sdk: directory.join("sdk"),
