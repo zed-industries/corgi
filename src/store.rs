@@ -368,6 +368,7 @@ impl Store {
         for d in [
             "cache",
             "pool",
+            "bins",
             "outdirs",
             "tmp",
             "reports",
@@ -677,6 +678,33 @@ impl Store {
             Err(e) => return Err(e).with_context(|| format!("materialize {}", dest.display())),
         }
         Ok(dest)
+    }
+
+    /// Hard-link a CAS blob into a content-addressed path as an executable.
+    /// Used for per-test sibling binary bundles (`CARGO_BIN_EXE_*`) where
+    /// binaries keep their canonical Cargo names inside one directory.
+    pub fn materialize_executable(&self, hash: &str, dest: &Path) -> Result<()> {
+        if fs::symlink_metadata(dest).is_ok() {
+            return Ok(());
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let src = self.cache_path(hash);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&src)?.permissions();
+            if perms.mode() & 0o111 != 0o111 {
+                perms.set_mode(0o755);
+                fs::set_permissions(&src, perms)?;
+            }
+        }
+        match fs::hard_link(&src, dest) {
+            Ok(()) => {}
+            Err(_) if dest.exists() => {}
+            Err(e) => return Err(e).with_context(|| format!("materialize {}", dest.display())),
+        }
+        Ok(())
     }
 
     /// Content hash of a directory with store-persisted caching.

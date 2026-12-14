@@ -317,6 +317,64 @@ fn is_apple_target(platform: &str) -> bool {
 
 /// Both staging and export use this path: changing the recorded debug-map
 /// location without changing the action identity would alias different binaries.
+fn canonical_binary_file_name(target_name: &str, output_name: &str) -> String {
+    if output_name.ends_with(".exe") {
+        format!("{target_name}.exe")
+    } else if output_name.ends_with(".wasm") {
+        format!("{target_name}.wasm")
+    } else {
+        target_name.to_string()
+    }
+}
+
+fn binary_bundle_key(entries: &[(String, String, String)]) -> String {
+    let mut material = String::new();
+    for (_, file_name, key) in entries {
+        material.push_str(file_name);
+        material.push('=');
+        material.push_str(key);
+        material.push('\n');
+    }
+    sha256_hex(material.as_bytes())[..16].to_string()
+}
+
+fn prepend_toolchain_bin_to_path(rustc: &str) -> Option<(String, String)> {
+    let bin_dir = Path::new(rustc).parent()?;
+    let existing = std::env::var_os("PATH");
+    let mut paths = Vec::new();
+    paths.push(bin_dir.to_path_buf());
+    if let Some(existing) = existing {
+        for entry in std::env::split_paths(&existing) {
+            if entry != bin_dir {
+                paths.push(entry);
+            }
+        }
+    }
+    let joined = std::env::join_paths(paths).ok()?;
+    Some(("PATH".to_string(), joined.to_string_lossy().into_owned()))
+}
+
+fn test_runtime_environment(ctx: &Ctx, compile_env: &[(String, String)]) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = compile_env
+        .iter()
+        .filter(|(name, _)| name.starts_with("CARGO_BIN_EXE_"))
+        .chain(
+            ctx.config_env
+                .iter()
+                .filter(|(name, _)| std::env::var_os(name).is_none()),
+        )
+        .cloned()
+        .collect();
+    // Put Corgi's pinned toolchain bin directory first on PATH so tests that
+    // shell out to `rustc` use the exact pinned compiler without invoking
+    // rustup's shim or triggering toolchain downloads.
+    if let Some(path_entry) = prepend_toolchain_bin_to_path(&ctx.rustc) {
+        env.retain(|(name, _)| name != "PATH");
+        env.push(path_entry);
+    }
+    env
+}
+
 fn binary_export_path(ctx: &Ctx, index: usize, output_name: &str) -> PathBuf {
     let unit = &ctx.units[index];
     let mut directory = PathBuf::from("target");
@@ -331,13 +389,7 @@ fn binary_export_path(ctx: &Ctx, index: usize, output_name: &str) -> PathBuf {
             if unit.target.kind.iter().any(|kind| kind == "example") {
                 directory.push("examples");
             }
-            directory.push(if output_name.ends_with(".exe") {
-                format!("{}.exe", unit.target.name)
-            } else if output_name.ends_with(".wasm") {
-                format!("{}.wasm", unit.target.name)
-            } else {
-                unit.target.name.clone()
-            });
+            directory.push(canonical_binary_file_name(&unit.target.name, output_name));
         }
         Kind::Test => {
             directory.push("deps");
@@ -1671,19 +1723,30 @@ fn action_spec_with_producer_keys(
     if let ActionSpec::Compile(spec) = &mut spec {
         spec.environment
             .retain(|(name, _)| !name.starts_with("CARGO_BIN_EXE_"));
+        let mut binary_deps = Vec::new();
         for dependency in &ctx.units[index].deps {
             if !matches!(dependency.role, DependencyRole::BinaryExecutable) {
                 continue;
             }
             let (key, output) = producer(dependency.unit).context("binary producer key missing")?;
             let output = output.context("binary dependency artifact missing")?;
-            spec.environment.push((
-                format!("CARGO_BIN_EXE_{}", ctx.units[dependency.unit].target.name),
-                ctx.pool
-                    .join(Store::pool_file_name(&output, &key))
-                    .display()
-                    .to_string(),
-            ));
+            let target_name = ctx.units[dependency.unit].target.name.clone();
+            let file_name = canonical_binary_file_name(&target_name, &output);
+            binary_deps.push((target_name, file_name, key));
+        }
+        if !binary_deps.is_empty() {
+            binary_deps.sort();
+            // Stage sibling package binaries together under their canonical Cargo
+            // names inside one content-addressed directory so binaries that locate
+            // companion binaries via `current_exe().parent().join(...)` work just
+            // like under Cargo's target/debug/.
+            let bundle_dir = ctx.store.root.join("bins").join(binary_bundle_key(&binary_deps));
+            for (target_name, file_name, _) in &binary_deps {
+                spec.environment.push((
+                    format!("CARGO_BIN_EXE_{target_name}"),
+                    bundle_dir.join(file_name).display().to_string(),
+                ));
+            }
         }
         spec.environment.sort();
     }
@@ -3880,6 +3943,11 @@ fn clean_trim(store: &Store, older_than: Option<std::time::Duration>) -> Result<
         let ok = p.join(".ok");
         let verdict = if ok.exists() { stale(&ok) } else { stale(&p) };
         if verdict && retire_dir(store, &p) {
+            dirs += 1;
+        }
+    }
+    for p in read_dir_paths(&store.root.join("bins"))? {
+        if p.is_dir() && stale(&p) && retire_dir(store, &p) {
             dirs += 1;
         }
     }
@@ -6484,6 +6552,10 @@ fn build_inner(
                     // Export the harness before running it, so even a failing test
                     // leaves a debuggable binary behind.
                     let dest = ctx.export_binary(i, m, &r.res)?;
+                    let ActionSpec::Compile(spec) = &r.action.spec else {
+                        bail!("test harness compile action expected");
+                    };
+                    ctx.materialize_binary_bundle(&u.deps, spec, &results)?;
                     if json {
                         cargo_messages::artifact(&ctx, i, r, std::slice::from_ref(&dest))?;
                     }
@@ -6493,16 +6565,7 @@ fn build_inner(
                     }
                     let name = u.target.name.clone();
                     let cwd = ctx.meta.packages[u.pkg].root();
-                    let ActionSpec::Compile(spec) = &r.action.spec else {
-                        bail!("test harness compile action expected");
-                    };
-                    let binary_environment = spec
-                        .environment
-                        .iter()
-                        .filter(|(name, _)| name.starts_with("CARGO_BIN_EXE_"))
-                        .chain(runtime_environment.iter())
-                        .cloned()
-                        .collect();
+                    let binary_environment = test_runtime_environment(&ctx, &spec.environment);
                     if matches!(mode, Mode::Test) {
                         opaque_test_executables.push(BenchmarkExecutable {
                             name,
@@ -7578,6 +7641,38 @@ impl Ctx {
         Ok(destination)
     }
 
+    fn materialize_binary_bundle(
+        &self,
+        deps: &[UnitDep],
+        compile_spec: &CompileActionSpec,
+        results: &[OnceLock<UnitResult>],
+    ) -> Result<()> {
+        for dependency in deps {
+            if !matches!(dependency.role, DependencyRole::BinaryExecutable) {
+                continue;
+            }
+            let target_name = &self.units[dependency.unit].target.name;
+            let env_key = format!("CARGO_BIN_EXE_{target_name}");
+            let Some((_, dest_path)) = compile_spec
+                .environment
+                .iter()
+                .find(|(name, _)| name == &env_key)
+            else {
+                continue;
+            };
+            let result = results[dependency.unit]
+                .get()
+                .context("runtime binary not built")?;
+            let main = result.main.as_ref().context("runtime binary missing")?;
+            self.store
+                .materialize_executable(&main.hash, Path::new(dest_path))?;
+            if let Some(bundle_dir) = Path::new(dest_path).parent() {
+                Store::touch_used(bundle_dir);
+            }
+        }
+        Ok(())
+    }
+
     fn materialize_out_dir(&self, key: &str, archive: &OutDirArchive) -> Result<()> {
         let parent = self.store.root.join("outdirs").join(key);
         let sentinel = parent.join(".ok");
@@ -7830,6 +7925,39 @@ fn sandboxed_command(
         .command(program, Path::new(&ctx.workspace_root), extra_reads, writes)
 }
 
+/// Retry `ETXTBSY` (`ExecutableFileBusy`) briefly on Linux, where a concurrent
+/// worker's `fork()` can momentarily inherit a writable fd to a freshly staged
+/// binary before its `exec()` closes `O_CLOEXEC` descriptors.
+fn spawn_retrying_busy(command: &mut Command) -> io::Result<Child> {
+    let mut delay = Duration::from_millis(5);
+    for attempt in 0..10 {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 9 => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(100));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
+}
+
+fn output_retrying_busy(command: &mut Command) -> io::Result<std::process::Output> {
+    let mut delay = Duration::from_millis(5);
+    for attempt in 0..10 {
+        match command.output() {
+            Ok(output) => return Ok(output),
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 9 => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(100));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
+}
+
 fn configure_test_command(harness: &TestHarness) -> Command {
     let mut command = Command::new(&harness.path);
     command.current_dir(&harness.cwd);
@@ -7843,12 +7971,14 @@ fn run_benchmarks(benchmarks: &[BenchmarkExecutable], exec_args: &[String]) -> R
     }
     for benchmark in benchmarks {
         status!("Running", "benchmark {}", benchmark.name);
-        let status = Command::new(&benchmark.path)
+        let mut command = Command::new(&benchmark.path);
+        command
             .current_dir(&benchmark.cwd)
             .envs(benchmark.binary_environment.iter().cloned())
             .args(exec_args)
-            .arg("--bench")
-            .status()
+            .arg("--bench");
+        let status = spawn_retrying_busy(&mut command)
+            .and_then(|mut child| child.wait())
             .with_context(|| format!("running benchmark {}", benchmark.name))?;
         if !status.success() {
             bail!("benchmark {} failed with {status}", benchmark.name);
@@ -7868,9 +7998,8 @@ fn run_opaque_tests(
         command
             .current_dir(&executable.cwd)
             .envs(executable.binary_environment.iter().cloned());
-        let mut child = command
-            .args(exec_args)
-            .spawn()
+        command.args(exec_args);
+        let mut child = spawn_retrying_busy(&mut command)
             .with_context(|| format!("running test {}", executable.name))?;
         let (status, killed) = wait_for_test(&mut child, timeout)?;
         if killed {
@@ -7914,8 +8043,7 @@ fn list_tests(harness: &TestHarness, ignored: bool) -> Result<Vec<String>> {
     if ignored {
         command.arg("--ignored");
     }
-    let output = command
-        .output()
+    let output = output_retrying_busy(&mut command)
         .with_context(|| format!("listing tests in {}", harness.name))?;
     if !output.status.success() {
         io::Write::write_all(&mut io::stderr(), &output.stdout).ok();
@@ -7966,8 +8094,7 @@ fn run_test_case(
     let (stderr_capture, stderr_file) = TestCaptureFile::create(capture_directory, "stderr")?;
     command.stdout(Stdio::from(stdout_file));
     command.stderr(Stdio::from(stderr_file));
-    let mut child = command
-        .spawn()
+    let mut child = spawn_retrying_busy(&mut command)
         .with_context(|| format!("running {} {name}", harness.name))?;
     let (status, killed) = wait_for_test(&mut child, timeout)?;
     Ok(TestOutcome {
@@ -8020,17 +8147,8 @@ fn run_test_action(
     let ActionSpec::Compile(compile) = &compiled.action.spec else {
         bail!("test executable compile action expected");
     };
-    let binary_environment = compile
-        .environment
-        .iter()
-        .filter(|(name, _)| name.starts_with("CARGO_BIN_EXE_"))
-        .chain(
-            ctx.config_env
-                .iter()
-                .filter(|(name, _)| std::env::var_os(name).is_none()),
-        )
-        .cloned()
-        .collect();
+    ctx.materialize_binary_bundle(&unit.deps, compile, results)?;
+    let binary_environment = test_runtime_environment(ctx, &compile.environment);
     fs::create_dir_all("/tmp/corgi/target-tmp")?;
     let plan = &ctx.action_plans[index];
     let mut harness = TestHarness {
