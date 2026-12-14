@@ -488,8 +488,7 @@ impl Store {
             return Ok(hash);
         }
         fs::create_dir_all(dest.parent().unwrap())?;
-        publish_cas_file(path, &dest)
-            .with_context(|| format!("cas insert {}", dest.display()))?;
+        publish_cas_file(path, &dest).with_context(|| format!("cas insert {}", dest.display()))?;
         fs::remove_file(path).ok();
         Ok(hash)
     }
@@ -1201,9 +1200,7 @@ fn hard_link_cas(src: &Path, dest: &Path) -> std::io::Result<()> {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
             Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && attempt < 2
-                    && src.exists() =>
+                if error.kind() == std::io::ErrorKind::NotFound && attempt < 2 && src.exists() =>
             {
                 continue;
             }

@@ -242,11 +242,11 @@ pub struct BuildArgs {
     #[arg(long, value_enum, default_value = "human")]
     pub message_format: MessageFormat,
 
-    /// Upload executed build and test results to the remote cache; blocks and fails on upload errors unless `--pending-uploads` is also given (build/test only)
+    /// Upload executed build, check, clippy, and test results to the remote cache; blocks and fails on upload errors unless `--pending-uploads` is also given
     #[arg(long)]
     pub upload: bool,
 
-    /// Record un-uploaded cache entries to FILE without blocking or failing on upload; without `--upload`, records all executed entries without uploading (build/test only)
+    /// Record un-uploaded cache entries to FILE without blocking or failing on upload; without `--upload`, records all executed entries without uploading (build/check/clippy/test only)
     #[arg(long, value_name = "FILE")]
     pub pending_uploads: Option<PathBuf>,
 }
@@ -1056,6 +1056,29 @@ mod tests {
             args.build.pending_uploads.as_deref(),
             Some(std::path::Path::new("pending.json"))
         );
+
+        let cli = Cli::try_parse_from([
+            "corgi",
+            "clippy",
+            "--all-targets",
+            "--upload",
+            "--pending-uploads",
+            "clippy.json",
+            "--",
+            "-D",
+            "warnings",
+        ])
+        .unwrap();
+        let Some(Command::Clippy(args)) = cli.command else {
+            panic!("clippy command not parsed");
+        };
+        assert!(args.build.targets.all_targets);
+        assert!(args.build.build.upload);
+        assert_eq!(
+            args.build.build.pending_uploads.as_deref(),
+            Some(std::path::Path::new("clippy.json"))
+        );
+        assert_eq!(args.clippy_args, ["-D", "warnings"]);
 
         let cli =
             Cli::try_parse_from(["corgi", "cache", "upload", "build.json", "test.json"]).unwrap();

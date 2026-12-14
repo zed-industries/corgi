@@ -1740,7 +1740,11 @@ fn action_spec_with_producer_keys(
             // names inside one content-addressed directory so binaries that locate
             // companion binaries via `current_exe().parent().join(...)` work just
             // like under Cargo's target/debug/.
-            let bundle_dir = ctx.store.root.join("bins").join(binary_bundle_key(&binary_deps));
+            let bundle_dir = ctx
+                .store
+                .root
+                .join("bins")
+                .join(binary_bundle_key(&binary_deps));
             for (target_name, file_name, _) in &binary_deps {
                 spec.environment.push((
                     format!("CARGO_BIN_EXE_{target_name}"),

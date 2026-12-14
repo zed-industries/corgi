@@ -563,6 +563,50 @@ fn max_executable_bytes_skips_oversized_executables_but_publishes_libs_and_test_
 }
 
 #[test]
+fn clippy_publishes_and_reuses_remote_cache_results() {
+    let fixture = Fixture::new("remote-clippy");
+    fixture.write(
+        "corgi.toml",
+        &format!(
+            "[cache]\nread-url = \"{}/read\"\nmax-executable-bytes = 0\n",
+            fixture.remote.url
+        ),
+    );
+    let upload_output = fixture.run(&[
+        "clippy",
+        "--all-targets",
+        "--upload",
+        "--",
+        "-D",
+        "warnings",
+    ]);
+    assert!(upload_output.contains("Uploaded"), "{upload_output}");
+    // Metadata-only clippy targets are not linked executables, so max-executable-bytes = 0
+    // must not skip them.
+    let (_, app_record) = fixture.remote.record(|record| {
+        record["spec"]["target"]["name"] == "app" && record["spec"]["clippy"].is_string()
+    });
+
+    // Clear local store and verify a fresh clippy run downloads the cached check result.
+    fixture.clear_results();
+    let key = app_record["action_key"].as_str().unwrap();
+    let result_path = fixture
+        .store
+        .join("cache")
+        .join(&key[..2])
+        .join(format!("{key}.json"));
+    fs::remove_file(fixture.release_path()).unwrap();
+    symlink(&result_path, fixture.release_path()).unwrap();
+    let reuse_output = fixture.run(&["clippy", "--all-targets", "--", "-D", "warnings"]);
+    assert!(reuse_output.contains("Downloaded"), "{reuse_output}");
+    let report = fixture.report();
+    assert_eq!(
+        report_unit(&report, &fixture.directory.package_name, "clippy")["cache"]["probe"],
+        "remote"
+    );
+}
+
+#[test]
 fn remote_build_cache_lifecycle() {
     let mixed = Fixture::new("remote-incremental");
     let manifest = fs::read_to_string(mixed.workspace.join("Cargo.toml")).unwrap();

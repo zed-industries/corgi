@@ -325,7 +325,7 @@ pub(super) fn prepare_publication(
             "local artifact blobs missing"
         );
         // Check the executable size cap before expensive read-set validation.
-        if matches!(ctx.units[index].kind, Kind::Bin | Kind::Test) {
+        if !is_checked(ctx, index) && matches!(ctx.units[index].kind, Kind::Bin | Kind::Test) {
             let mut total_bytes = 0u64;
             for path in &paths {
                 total_bytes = total_bytes.saturating_add(fs::metadata(path)?.len());

@@ -193,13 +193,26 @@ fn real_main() -> Result<()> {
                     "--message-format=json is supported by `corgi build` only"
                 );
                 anyhow::ensure!(
-                    !args.upload || matches!(mode, build::Mode::Build | build::Mode::Test),
-                    "--upload is supported by `corgi build` and `corgi test` only"
+                    !args.upload
+                        || matches!(
+                            mode,
+                            build::Mode::Build
+                                | build::Mode::Check
+                                | build::Mode::Clippy
+                                | build::Mode::Test
+                        ),
+                    "--upload is supported by `corgi build`, `corgi check`, `corgi clippy`, and `corgi test` only"
                 );
                 anyhow::ensure!(
                     args.pending_uploads.is_none()
-                        || matches!(mode, build::Mode::Build | build::Mode::Test),
-                    "--pending-uploads is supported by `corgi build` and `corgi test` only"
+                        || matches!(
+                            mode,
+                            build::Mode::Build
+                                | build::Mode::Check
+                                | build::Mode::Clippy
+                                | build::Mode::Test
+                        ),
+                    "--pending-uploads is supported by `corgi build`, `corgi check`, `corgi clippy`, and `corgi test` only"
                 );
                 build::build(
                     store,

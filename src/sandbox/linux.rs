@@ -26,10 +26,7 @@ pub fn is_sandbox_invocation(argv: &[OsString]) -> bool {
 }
 
 pub fn setup_linux_sandbox(store: &Store, mut runtime_paths: Vec<PathBuf>) -> Result<LinuxSandbox> {
-    ensure!(
-        cfg!(target_os = "linux"),
-        "Linux sandboxing requires Linux"
-    );
+    ensure!(cfg!(target_os = "linux"), "Linux sandboxing requires Linux");
     let executable =
         std::env::current_exe().context("locating current corgi executable for Linux sandbox")?;
     runtime_paths.push(store.root.clone());
@@ -330,10 +327,7 @@ pub fn run_sandbox_invocation(argv: &[OsString]) -> Result<()> {
 
     let hostname = c"corgi";
     if unsafe { libc::sethostname(hostname.as_ptr(), hostname.to_bytes().len()) } != 0 {
-        bail!(
-            "sethostname failed: {}",
-            std::io::Error::last_os_error()
-        );
+        bail!("sethostname failed: {}", std::io::Error::last_os_error());
     }
 
     // Isolate mount propagation before creating the staging root.
@@ -397,7 +391,7 @@ pub fn run_sandbox_invocation(argv: &[OsString]) -> Result<()> {
             libc::MS_BIND,
             None,
         )
-            .with_context(|| format!("binding /dev/{device}"))?;
+        .with_context(|| format!("binding /dev/{device}"))?;
     }
     let shm_dir = dev_dir.join("shm");
     fs::create_dir_all(&shm_dir)?;
@@ -450,7 +444,9 @@ pub fn run_sandbox_invocation(argv: &[OsString]) -> Result<()> {
                     0,
                     Some(c"mode=0755"),
                 )
-                .with_context(|| format!("mounting projection tmpfs at {}", destination.display()))?;
+                .with_context(|| {
+                    format!("mounting projection tmpfs at {}", destination.display())
+                })?;
             }
             MountOp::Symlink {
                 target: link_target,
@@ -554,7 +550,10 @@ pub fn run_sandbox_invocation(argv: &[OsString]) -> Result<()> {
         bail!("chroot failed: {}", std::io::Error::last_os_error());
     }
     if unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
-        bail!("chdir(\"/\") after chroot failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "chdir(\"/\") after chroot failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     std::env::set_current_dir(&saved_cwd).with_context(|| {
         format!(
@@ -709,9 +708,12 @@ fn parse_sandbox_args(argv: &[OsString]) -> Result<SandboxPlan> {
 
 #[cfg(target_os = "linux")]
 fn in_root(stage_root: &Path, destination: &Path) -> Result<PathBuf> {
-    let relative = destination
-        .strip_prefix("/")
-        .with_context(|| format!("sandbox destination must be absolute: {}", destination.display()))?;
+    let relative = destination.strip_prefix("/").with_context(|| {
+        format!(
+            "sandbox destination must be absolute: {}",
+            destination.display()
+        )
+    })?;
     Ok(stage_root.join(relative))
 }
 
@@ -740,8 +742,8 @@ fn mount_raw(
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    let target_c =
-        CString::new(target.as_os_str().as_bytes()).context("mount target contains interior NUL")?;
+    let target_c = CString::new(target.as_os_str().as_bytes())
+        .context("mount target contains interior NUL")?;
     let rc = unsafe {
         libc::mount(
             source.map_or(std::ptr::null(), |s| s.as_ptr()),
@@ -808,7 +810,11 @@ fn close_leaked_directory_and_socket_fds() -> Result<()> {
     let mut open_fds = Vec::new();
     for entry in fs::read_dir("/proc/self/fd").context("listing /proc/self/fd")? {
         let entry = entry?;
-        if let Some(fd) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) {
+        if let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        {
             if fd > 2 {
                 open_fds.push(fd);
             }
@@ -875,14 +881,11 @@ fn drop_all_capabilities() -> Result<()> {
         version: 0x2008_0522, // _LINUX_CAPABILITY_VERSION_3
         pid: 0,
     };
-    let data = [
-        CapUserData {
-            effective: 0,
-            permitted: 0,
-            inheritable: 0,
-        };
-        2
-    ];
+    let data = [CapUserData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
     let rc = unsafe { libc::syscall(libc::SYS_capset, &mut header, data.as_ptr()) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error()).context("clearing process capabilities");
