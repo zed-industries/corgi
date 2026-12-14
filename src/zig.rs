@@ -508,16 +508,31 @@ fn link_libstdcxx(
         } else if let Some(path) = argument.strip_prefix('@') {
             let contents = std::fs::read_to_string(path)
                 .with_context(|| format!("reading linker response file {path}"))?;
-            uses_libstdcxx |= contents.lines().any(|line| line == "-lstdc++");
+            uses_libstdcxx |= contents
+                .lines()
+                .any(|line| line.trim_matches('"') == "-lstdc++");
         }
     }
     if !uses_libstdcxx {
         return Ok(args);
     }
-    let rewrite = |argument: &str| match argument {
-        "-lstdc++" => LIBSTDCXX_LINK_ARGUMENT.to_string(),
-        "-lgcc_s" => LIBGCC_S_LINK_ARGUMENT.to_string(),
-        other => other.to_string(),
+    let rewrite = |argument: &str| {
+        let quoted = argument.len() >= 2 && argument.starts_with('"') && argument.ends_with('"');
+        let unquoted = if quoted {
+            &argument[1..argument.len() - 1]
+        } else {
+            argument
+        };
+        let replaced = match unquoted {
+            "-lstdc++" => LIBSTDCXX_LINK_ARGUMENT,
+            "-lgcc_s" => LIBGCC_S_LINK_ARGUMENT,
+            _ => return argument.to_string(),
+        };
+        if quoted {
+            format!("\"{replaced}\"")
+        } else {
+            replaced.to_string()
+        }
     };
     let mut result = Vec::with_capacity(args.len() + 5);
     for argument in &args {
@@ -701,6 +716,34 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&rewritten).unwrap(),
             "main.o\n-lcorgi_libstdcxx\n-lcorgi_libgcc_s\n"
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn quoted_response_file_entries_rewrite_libstdcxx() {
+        let directory =
+            std::env::temp_dir().join(format!("corgi-zig-quoted-response-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let response = directory.join("linker-arguments");
+        std::fs::write(&response, "\"main.o\"\n\"-lstdc++\"\n\"-lgcc_s\"\n").unwrap();
+        let result = link_libstdcxx(
+            vec![format!("@{}", response.display())],
+            false,
+            Path::new("/store/cxx-link"),
+        )
+        .unwrap();
+        let rewritten = directory.join("corgi-cxx-linker-arguments");
+        assert_eq!(
+            result,
+            vec![
+                format!("@{}", rewritten.display()),
+                "-L/store/cxx-link".to_string(),
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&rewritten).unwrap(),
+            "\"main.o\"\n\"-lcorgi_libstdcxx\"\n\"-lcorgi_libgcc_s\"\n"
         );
         std::fs::remove_dir_all(&directory).unwrap();
     }

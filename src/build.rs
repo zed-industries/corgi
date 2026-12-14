@@ -811,6 +811,10 @@ impl ManagedDarwinToolchain {
 struct ZigRuntime {
     directory: PathBuf,
     logical_directory: PathBuf,
+    /// Persistent store-level `ZIG_GLOBAL_CACHE_DIR` shared across actions so
+    /// Zig compiles `libc++`, `libc++abi`, `libunwind`, `compiler-rt`, and
+    /// glibc stubs once per Zig version rather than on every link.
+    global_cache: PathBuf,
     cc: PathBuf,
     /// Header search flags that make bindgen parse the headers Zig compiles
     /// against; None for targets without them.
@@ -3441,10 +3445,18 @@ fn ensure_zig(
                 .join(" ")
         });
     let logical_directory = logical_wrapper_directory(store, "zig-wrappers", &wrapper_identity);
+    let global_cache = store
+        .root
+        .join("tools")
+        .join(format!("zig-cache-{}", crate::zig::VERSION));
+    fs::create_dir_all(&global_cache)
+        .with_context(|| format!("creating Zig global cache {}", global_cache.display()))?;
+    touch_tool_marker(&global_cache);
     Ok(ZigRuntime {
         cc: wrapper_dir.join("cc"),
         directory: wrapper_dir,
         logical_directory,
+        global_cache,
         bindgen_args,
         use_zig_as_rust_linker: target.use_zig_as_rust_linker,
         identity: wrapper_identity,
@@ -11102,14 +11114,15 @@ fn compile(
     if let Some(d) = &incr_dir {
         writes.push(d.as_path());
     }
+    if let Some(zig) = &ctx.zig {
+        writes.push(zig.global_cache.as_path());
+    }
     let mut cmd = sandboxed_command(ctx, executor, &reads, &writes)?;
     cmd.current_dir(compile_dir);
     cmd.env_clear();
     cmd.env("TMPDIR", &scratch);
-    if ctx.zig.is_some() {
-        let zig_global_cache = scratch.join("zig-global-cache");
+    if let Some(zig) = &ctx.zig {
         let zig_local_cache = scratch.join("zig-local-cache");
-        fs::create_dir_all(&zig_global_cache)?;
         fs::create_dir_all(&zig_local_cache)?;
         if let Some(version) = ctx
             .rustc_version
@@ -11118,7 +11131,8 @@ fn compile(
         {
             cmd.env("CARGO_ZIGBUILD_RUSTC_VERSION", version);
         }
-        cmd.env("ZIG_GLOBAL_CACHE_DIR", &zig_global_cache);
+        cmd.env("CARGO_ZIGBUILD_ZIG_VERSION", crate::zig::VERSION);
+        cmd.env("ZIG_GLOBAL_CACHE_DIR", &zig.global_cache);
         cmd.env("ZIG_LOCAL_CACHE_DIR", &zig_local_cache);
     }
     for (k, v) in &ctx.base_env {
@@ -11753,15 +11767,16 @@ fn run_build_script(
     let mut unfinished = compiler_race::Staging(vec![final_parent.clone()]);
     let package_inputs = ctx.package_read_inputs(unit.pkg, PackageReadPhase::BuildScriptRun)?;
     let reads: Vec<&Path> = package_inputs.paths.iter().map(PathBuf::as_path).collect();
-    let writes: Vec<&Path> = vec![&final_parent, &scratch];
+    let mut writes: Vec<&Path> = vec![&final_parent, &scratch];
+    if let Some(zig) = &ctx.zig {
+        writes.push(zig.global_cache.as_path());
+    }
     let mut cmd = sandboxed_command(ctx, &script_path.to_string_lossy(), &reads, &writes)?;
     cmd.current_dir(&pkg_root);
     cmd.env_clear();
     cmd.env("TMPDIR", &scratch);
-    if ctx.zig.is_some() {
-        let zig_global_cache = scratch.join("zig-global-cache");
+    if let Some(zig) = &ctx.zig {
         let zig_local_cache = scratch.join("zig-local-cache");
-        fs::create_dir_all(&zig_global_cache)?;
         fs::create_dir_all(&zig_local_cache)?;
         if let Some(version) = ctx
             .rustc_version
@@ -11770,7 +11785,8 @@ fn run_build_script(
         {
             cmd.env("CARGO_ZIGBUILD_RUSTC_VERSION", version);
         }
-        cmd.env("ZIG_GLOBAL_CACHE_DIR", &zig_global_cache);
+        cmd.env("CARGO_ZIGBUILD_ZIG_VERSION", crate::zig::VERSION);
+        cmd.env("ZIG_GLOBAL_CACHE_DIR", &zig.global_cache);
         cmd.env("ZIG_LOCAL_CACHE_DIR", &zig_local_cache);
     }
     for (k, v) in &ctx.base_env {

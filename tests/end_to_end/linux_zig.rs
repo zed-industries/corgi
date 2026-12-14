@@ -113,4 +113,58 @@ fn main() {
             "Zig target binaries must not require the host's Nix runtime"
         );
     }
+    let zig_cache = store
+        .join("tools")
+        .join(format!("zig-cache-{}", corgi_zig_version()));
+    assert!(
+        zig_cache.is_dir() && fs::read_dir(&zig_cache).unwrap().next().is_some(),
+        "expected persistent Zig global cache to be populated at {}",
+        zig_cache.display()
+    );
+}
+
+#[test]
+fn zig_global_cache_persists_libcxx_across_links() {
+    let directory = TestDirectory::new("linux-zig-libcxx-cache");
+    let workspace = directory.path.join("workspace");
+    write_linux_package(&workspace, &directory.package_name);
+    fs::write(
+        workspace.join("build.rs"),
+        "fn main() {\n    println!(\"cargo::rustc-link-lib=c++\");\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("src/main.rs"),
+        "fn main() { println!(\"v1\"); }\n",
+    )
+    .unwrap();
+    let store = directory.path.join("store");
+    let target = format!("{}-unknown-linux-gnu.2.35", std::env::consts::ARCH);
+
+    let first = invoke_corgi_with_store(&workspace, "build", ["--target", &target], &store);
+    assert_success(&first, "first -lc++ build populates Zig global cache");
+
+    let zig_cache = store
+        .join("tools")
+        .join(format!("zig-cache-{}", corgi_zig_version()));
+    assert!(
+        zig_cache.is_dir() && fs::read_dir(&zig_cache).unwrap().next().is_some(),
+        "expected persistent Zig global cache at {}",
+        zig_cache.display()
+    );
+
+    // Edit source so Corgi must recompile and relink the executable, then confirm
+    // Zig reuses the cached libc++ rather than recompiling it from source.
+    fs::write(
+        workspace.join("src/main.rs"),
+        "fn main() { println!(\"v2\"); }\n",
+    )
+    .unwrap();
+    let second = invoke_corgi_with_store(&workspace, "build", ["--target", &target], &store);
+    assert_success(&second, "second -lc++ build reuses Zig global cache");
+    let second_stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        !second_stderr.contains("libcxx/src/"),
+        "expected second -lc++ link to reuse cached libc++, got stderr:\n{second_stderr}"
+    );
 }
