@@ -54,6 +54,8 @@ pub(super) fn compute_keys(ctx: &Ctx) -> Result<Vec<String>> {
             let package = &ctx.meta.packages[unit.pkg];
             let hash = if package.source.is_some() {
                 ctx.immutable_source_hash(unit.pkg)?
+            } else if let Some(hash) = ctx.sysroot_source_hash(unit.pkg) {
+                hash
             } else {
                 sha256_hex(&serde_json::to_vec(&ctx.store.hash_file_set_cached(
                     &package.root(),

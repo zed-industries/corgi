@@ -2013,13 +2013,13 @@ fn compute_action_plans(ctx: &Ctx) -> Result<Vec<ActionPlan>> {
     fn plan_action(ctx: &Ctx, index: usize, plans: &[OnceLock<ActionPlan>]) -> Result<ActionPlan> {
         let unit = &ctx.units[index];
         let package = &ctx.meta.packages[unit.pkg];
-        let source_hash = package
-            .source
-            .as_ref()
-            .map(|_| ctx.immutable_source_hash(unit.pkg))
-            .transpose()?;
+        let source_hash = if package.source.is_some() {
+            Some(ctx.immutable_source_hash(unit.pkg)?)
+        } else {
+            ctx.sysroot_source_hash(unit.pkg)
+        };
         let manifest_hash = crate::store::sha256_file(Path::new(&package.manifest_path))?;
-        let source_layout_hash = if package.source.is_none() {
+        let source_layout_hash = if source_hash.is_none() {
             Some(rust_source_layout_hash(&ctx.source_files_for(unit.pkg)?))
         } else {
             None
@@ -4780,6 +4780,46 @@ fn find_standard_library_manifest(sysroot: &Path) -> Result<PathBuf> {
         lockfile.display()
     );
     Ok(manifest)
+}
+
+/// Returns `manifest_path` normalized under `sysroot` when it belongs to the
+/// toolchain's `rust-src` tree.
+///
+/// Canonicalizes `lib/rustlib/src/rust/library` and `lib/rustlib/src/rust`
+/// rather than only `sysroot`, because supplied toolchains such as Nix symlink
+/// `rust-src` from a separate store path.
+fn sysroot_std_manifest_relative_path(sysroot: &Path, manifest_path: &Path) -> Option<String> {
+    let library_root = sysroot.join("lib/rustlib/src/rust/library");
+    if let Ok(relative) = manifest_path.strip_prefix(&library_root) {
+        return Some(format!(
+            "lib/rustlib/src/rust/library/{}",
+            relative.to_slash_lossy()
+        ));
+    }
+    let manifest =
+        dunce::canonicalize(manifest_path).unwrap_or_else(|_| manifest_path.to_path_buf());
+    if let Ok(canonical_library) = dunce::canonicalize(&library_root) {
+        if let Ok(relative) = manifest.strip_prefix(&canonical_library) {
+            return Some(format!(
+                "lib/rustlib/src/rust/library/{}",
+                relative.to_slash_lossy()
+            ));
+        }
+    }
+    let rust_src_root = sysroot.join("lib/rustlib/src/rust");
+    if let Ok(canonical_rust_src) = dunce::canonicalize(&rust_src_root) {
+        if let Ok(relative) = manifest.strip_prefix(&canonical_rust_src) {
+            return Some(format!(
+                "lib/rustlib/src/rust/{}",
+                relative.to_slash_lossy()
+            ));
+        }
+    }
+    let canonical_sysroot = dunce::canonicalize(sysroot).unwrap_or_else(|_| sysroot.to_path_buf());
+    manifest
+        .strip_prefix(&canonical_sysroot)
+        .ok()
+        .map(|relative| relative.to_slash_lossy().into_owned())
 }
 
 /// Read the rustc commit Rust distributed for a dated `nightly-` or `beta-` pin.
@@ -8437,6 +8477,24 @@ impl Ctx {
         }
         self.src_hash_memo.lock().unwrap().insert(pi, h.clone());
         Ok(h)
+    }
+
+    /// Returns a deterministic source hash when a path package belongs to the
+    /// toolchain's immutable `rust-src` tree (used by `build-std`, including
+    /// `core` which includes sibling crates like `stdarch` outside its own
+    /// package root).
+    fn sysroot_source_hash(&self, package_index: usize) -> Option<String> {
+        let package = &self.meta.packages[package_index];
+        if !self.build_std || package.source.is_some() {
+            return None;
+        }
+        let relative = sysroot_std_manifest_relative_path(
+            Path::new(&self.sysroot),
+            Path::new(&package.manifest_path),
+        )?;
+        Some(sha256_hex(
+            format!("sysroot-std\0{}\0{relative}", self.rustc_version).as_bytes(),
+        ))
     }
 
     fn pkg_env(&self, pkg: &Package) -> Vec<(String, String)> {
@@ -13879,5 +13937,46 @@ mod unit_graph_tests {
             units[0].deps[0].role,
             DependencyRole::Extern("priv,noprelude,nounused:core".to_string())
         );
+    }
+
+    #[test]
+    fn sysroot_std_manifest_relative_path_follows_symlinked_rust_src() {
+        let root = std::env::temp_dir().join(format!(
+            "corgi-sysroot-std-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sysroot = root.join("sysroot");
+        let external_rust_src = root.join("external-rust-src");
+        let core_manifest = external_rust_src.join("library/core/Cargo.toml");
+        std::fs::create_dir_all(core_manifest.parent().unwrap()).unwrap();
+        std::fs::write(&core_manifest, "").unwrap();
+        let rust_src_link = sysroot.join("lib/rustlib/src/rust");
+        std::fs::create_dir_all(rust_src_link.parent().unwrap()).unwrap();
+        crate::platform::symlink(&external_rust_src, &rust_src_link).unwrap();
+
+        let workspace_manifest = root.join("workspace/Cargo.toml");
+        std::fs::create_dir_all(workspace_manifest.parent().unwrap()).unwrap();
+        std::fs::write(&workspace_manifest, "").unwrap();
+
+        let relative_from_canonical =
+            super::sysroot_std_manifest_relative_path(&sysroot, &core_manifest);
+        let relative_from_symlink = super::sysroot_std_manifest_relative_path(
+            &sysroot,
+            &rust_src_link.join("library/core/Cargo.toml"),
+        );
+        let outside = super::sysroot_std_manifest_relative_path(&sysroot, &workspace_manifest);
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            relative_from_canonical.as_deref(),
+            Some("lib/rustlib/src/rust/library/core/Cargo.toml")
+        );
+        assert_eq!(relative_from_symlink, relative_from_canonical);
+        assert_eq!(outside, None);
     }
 }

@@ -607,6 +607,42 @@ fn clippy_publishes_and_reuses_remote_cache_results() {
 }
 
 #[test]
+fn build_std_publishes_and_reuses_core_remote_cache_results() {
+    let fixture = Fixture::new("remote-build-std");
+    fixture.write(
+        "Cargo.toml",
+        &format!(
+            "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            fixture.directory.package_name
+        ),
+    );
+    fixture.write(
+        ".cargo/config.toml",
+        "[env]\nRUSTC_BOOTSTRAP = \"1\"\n[unstable]\nbuild-std = [\"core\"]\n",
+    );
+    fixture.write("src/lib.rs", "#![no_std]\npub fn answer() -> u32 { 42 }\n");
+    fs::remove_file(fixture.workspace.join("src/main.rs")).unwrap();
+    let upload_output = fixture.run(&["check", "--target", "wasm32-unknown-unknown", "--upload"]);
+    assert!(
+        !upload_output.contains("invalid read-set path"),
+        "core must publish without read-set validation errors:\n{upload_output}"
+    );
+    fixture
+        .remote
+        .record(|record| record["spec"]["target"]["name"] == "core");
+
+    fixture.clear_results();
+    // Edit the root crate so it must recompile against core, forcing core to
+    // come from the remote cache rather than being skipped behind a root hit.
+    fixture.write("src/lib.rs", "#![no_std]\npub fn answer() -> u32 { 43 }\n");
+    let reuse_output = fixture.run(&["check", "--target", "wasm32-unknown-unknown"]);
+    assert!(
+        reuse_output.contains("Downloaded core "),
+        "expected fresh check to download core from remote cache:\n{reuse_output}"
+    );
+}
+
+#[test]
 fn remote_build_cache_lifecycle() {
     let mixed = Fixture::new("remote-incremental");
     let manifest = fs::read_to_string(mixed.workspace.join("Cargo.toml")).unwrap();
