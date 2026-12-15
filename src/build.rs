@@ -304,6 +304,37 @@ fn is_checked(ctx: &Ctx, idx: usize) -> bool {
     ctx.check_mode[idx]
 }
 
+/// Whether an action links an executable larger than `max_bytes`.
+///
+/// Only binaries and test harnesses count: they statically link their whole
+/// dependency graph, so they are large and unique to each commit. Proc-macro
+/// and other shared libraries are excluded even though their outputs are
+/// marked executable, since they are shared between commits.
+///
+/// # Errors
+///
+/// Returns an error when an output blob's size cannot be read.
+fn is_oversized_executable(
+    ctx: &Ctx,
+    idx: usize,
+    result: &ActionResult,
+    max_bytes: u64,
+) -> Result<bool> {
+    if is_checked(ctx, idx) || !matches!(ctx.units[idx].kind, Kind::Bin | Kind::Test) {
+        return Ok(false);
+    }
+    let mut total_bytes = 0u64;
+    let hashes = result
+        .outputs
+        .iter()
+        .map(|output| &output.hash)
+        .chain(result.out_dir.iter().map(|archive| &archive.hash));
+    for hash in hashes {
+        total_bytes = total_bytes.saturating_add(fs::metadata(ctx.store.cache_path(hash))?.len());
+    }
+    Ok(total_bytes > max_bytes)
+}
+
 fn is_pipelined(ctx: &Ctx, idx: usize) -> bool {
     unit_pipelined(&ctx.units[idx]) || is_checked(ctx, idx)
 }
@@ -4337,7 +4368,7 @@ pub fn clean(store: &Store, all: bool, older_than: Option<std::time::Duration>) 
         "CLEAN",
         bytes as f64 / 1e6
     );
-    Ok(())
+    crate::store_limits::enforce(store)
 }
 
 /// Auto-trim after builds, at most once per day (Go's trim.txt scheme).
@@ -4652,7 +4683,7 @@ fn clean_trim(store: &Store, older_than: Option<std::time::Duration>) -> Result<
 /// then reclaim its contents. A failed recursive deletion can leave garbage
 /// in `tmp`, but never a partial toolchain, OUT_DIR, or source checkout that
 /// another process could mistake for a valid cache entry.
-fn retire_dir(store: &Store, path: &Path) -> bool {
+pub(crate) fn retire_dir(store: &Store, path: &Path) -> bool {
     let retired = store.tmp_path("gc");
     if fs::create_dir_all(retired.parent().unwrap()).is_err() || fs::rename(path, &retired).is_err()
     {
@@ -5846,7 +5877,16 @@ pub fn build(store: Store, dir: &Path, mut opts: BuildOpts) -> Result<()> {
     let recorder = Arc::new(crate::report::Recorder::new_at(run, monotonic_started_at));
     recorder.update(|report| report.run.outcome.stage = Some("setup".to_string()));
     let json = opts.json;
+    let limits = store.limits();
     let mut result = build_inner(store, dir, opts, host_platform, Arc::clone(&recorder));
+    // Failed builds write to the store too, so limits apply whatever the outcome.
+    if !limits.is_unlimited() {
+        let enforced = Store::new(store_root.clone())
+            .and_then(|store| crate::store_limits::enforce(&store.with_limits(limits)));
+        if let Err(error) = enforced {
+            eprintln!("corgi warning: could not enforce store limits: {error:#}");
+        }
+    }
     if json {
         // Keep the build's own error, and still record the run, if stdout is gone.
         if let Err(error) = cargo_messages::finished(result.is_ok()) {
@@ -8365,7 +8405,7 @@ impl Ctx {
             self.store
                 .materialize_executable(&main.hash, Path::new(dest_path))?;
             if let Some(bundle_dir) = Path::new(dest_path).parent() {
-                Store::touch_used(bundle_dir);
+                self.store.touch_bundle(bundle_dir);
             }
         }
         Ok(())
@@ -8465,6 +8505,14 @@ impl Ctx {
         Ok(())
     }
 
+    /// Size above which binaries and test harnesses are not published remotely.
+    fn max_executable_bytes(&self) -> u64 {
+        self.remote.as_ref().map_or(
+            crate::remote::DEFAULT_MAX_EXECUTABLE_BYTES,
+            crate::remote::Cache::max_executable_bytes,
+        )
+    }
+
     fn touch_action_retention(&self, index: usize, key: &str, result: &ActionResult) {
         let package = &self.meta.packages[self.units[index].pkg];
         let class = if self.meta.workspace_members.contains(&package.id) {
@@ -8475,6 +8523,14 @@ impl Ctx {
         Store::touch_classified(&self.store.action_path(key), class);
         for output in &result.outputs {
             Store::touch_classified(&self.store.cache_path(&output.hash), class);
+        }
+        if self.store.limits().oversized_executable_ttl.is_some()
+            && is_oversized_executable(self, index, result, self.max_executable_bytes())
+                .unwrap_or(false)
+        {
+            for output in &result.outputs {
+                self.store.mark_ephemeral(&output.hash);
+            }
         }
         if let Some(archive) = &result.out_dir {
             Store::touch_classified(&self.store.cache_path(&archive.hash), class);

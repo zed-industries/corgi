@@ -2,7 +2,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-fn parse_clean_age(value: &str) -> Result<std::time::Duration, &'static str> {
+pub(crate) fn parse_clean_age(value: &str) -> Result<std::time::Duration, &'static str> {
     let unit_start = value
         .find(|character: char| !character.is_ascii_digit())
         .ok_or("expected a whole number followed by s, m, h, or d (e.g. 24h)")?;

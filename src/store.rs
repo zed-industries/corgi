@@ -1,3 +1,4 @@
+use crate::store_limits::StoreLimits;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -361,6 +362,7 @@ pub struct Store {
     /// stores at the same path produce identical artifacts on every machine.
     pub root: PathBuf,
     counter: AtomicU64,
+    limits: StoreLimits,
 }
 
 impl Store {
@@ -376,6 +378,7 @@ impl Store {
             "reports",
             "metrics",
             "manifests",
+            "ephemeral",
         ] {
             fs::create_dir_all(root.join(d))?;
         }
@@ -385,7 +388,50 @@ impl Store {
         Ok(Store {
             root,
             counter: AtomicU64::new(0),
+            limits: StoreLimits::default(),
         })
+    }
+
+    /// Applies machine-local disk limits to this store's cleanup passes.
+    pub fn with_limits(mut self, limits: StoreLimits) -> Store {
+        self.limits = limits;
+        self
+    }
+
+    pub fn limits(&self) -> StoreLimits {
+        self.limits
+    }
+
+    /// Records that a `bins/` bundle was just used.
+    ///
+    /// With an oversized-executable TTL the refresh is unthrottled, so a
+    /// bundle a test is running from never looks older than its last use.
+    pub fn touch_bundle(&self, bundle: &Path) {
+        if self.limits.oversized_executable_ttl.is_none() {
+            Self::touch_used(bundle);
+        } else if let Ok(directory) = fs::File::open(bundle) {
+            let _ = directory.set_modified(std::time::SystemTime::now());
+        }
+    }
+
+    /// Marks a CAS blob as short-lived and restarts its time-to-live.
+    ///
+    /// Marked blobs are deleted once unused for the configured
+    /// oversized-executable TTL. The refresh is deliberately unthrottled:
+    /// a blob in use must never look older than the time since its last use.
+    pub fn mark_ephemeral(&self, hash: &str) {
+        let marker = self.root.join("ephemeral").join(hash);
+        let refreshed = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&marker)
+            .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+        if let Err(error) = refreshed {
+            eprintln!(
+                "corgi warning: could not mark {} as ephemeral: {error}",
+                marker.display()
+            );
+        }
     }
 
     /// Throttled use-marker for GC (Go's scheme): refresh a file's mtime on
@@ -1364,7 +1410,9 @@ fn debug_directory_is_complete(
 
 #[cfg(test)]
 mod manifest_publication_tests {
-    use super::{publish_atomic_file, trim_manifest_directory, ReadSetManifestEntry, Store};
+    use super::{
+        publish_atomic_file, trim_manifest_directory, ReadSetManifestEntry, Store, StoreLimits,
+    };
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, SystemTime};
@@ -1536,6 +1584,7 @@ mod manifest_publication_tests {
                 store: Store {
                     root,
                     counter: AtomicU64::new(0),
+                    limits: StoreLimits::default(),
                 },
             }
         }
@@ -1550,7 +1599,7 @@ mod manifest_publication_tests {
 
 #[cfg(test)]
 mod debug_export_tests {
-    use super::{sha256_hex, DebugManifest, Store, DEBUG_MARKER};
+    use super::{sha256_hex, DebugManifest, Store, StoreLimits, DEBUG_MARKER};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1680,6 +1729,7 @@ mod debug_export_tests {
         let second_store = Store {
             root: store.root.clone(),
             counter: AtomicU64::new(0),
+            limits: StoreLimits::default(),
         };
 
         std::thread::scope(|scope| {
@@ -1833,6 +1883,7 @@ mod debug_export_tests {
             Store {
                 root: root.clone(),
                 counter: AtomicU64::new(0),
+                limits: StoreLimits::default(),
             },
             root,
         )

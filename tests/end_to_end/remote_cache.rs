@@ -460,6 +460,60 @@ fn best_effort_upload_defers_remaining_uploads_to_cache_upload() {
 }
 
 #[test]
+fn oversized_executable_ttl_removes_executables_unused_past_the_ttl() {
+    let fixture = Fixture::new("remote-exe-ttl");
+    fixture.write(
+        "tests/smoke.rs",
+        "#[test]\nfn passes() { assert_eq!(dependency::value(), 42); }\n",
+    );
+    fixture.write(
+        "corgi.toml",
+        &format!(
+            "[cache]\nread-url = \"{}/read\"\nmax-executable-bytes = 0\n",
+            fixture.remote.url
+        ),
+    );
+    let run_with_ttl = |arguments: &[&str]| {
+        let output = fixture
+            .command(arguments)
+            .env("CORGI_OVERSIZED_EXECUTABLE_TTL", "1h")
+            .output()
+            .unwrap();
+        assert_success(&output, &format!("corgi {}", arguments.join(" ")));
+        String::from_utf8(output.stderr).unwrap()
+    };
+
+    run_with_ttl(&["test"]);
+    let markers: Vec<_> = fs::read_dir(fixture.store.join("ephemeral"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(!markers.is_empty(), "executables over the limit are marked");
+    let blobs: Vec<_> = markers
+        .iter()
+        .map(|marker| {
+            let hash = marker.file_name().unwrap().to_str().unwrap();
+            fixture.store.join("cache").join(&hash[..2]).join(hash)
+        })
+        .collect();
+    assert!(blobs.iter().all(|blob| blob.exists()), "{blobs:?}");
+
+    let expired = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    for marker in &markers {
+        fs::File::open(marker)
+            .unwrap()
+            .set_modified(expired)
+            .unwrap();
+    }
+    let output = run_with_ttl(&["clean"]);
+    assert!(output.contains("oversized executables"), "{output}");
+    assert!(
+        blobs.iter().all(|blob| !blob.exists()),
+        "expired executables are deleted: {blobs:?}"
+    );
+}
+
+#[test]
 fn max_executable_bytes_skips_oversized_executables_but_publishes_libs_and_test_runs() {
     let fixture = Fixture::new("remote-exe-cap");
     fixture.write(

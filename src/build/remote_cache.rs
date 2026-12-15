@@ -434,20 +434,14 @@ pub(super) fn prepare_publication(
             "local artifact blobs missing"
         );
         // Check the executable size cap before expensive read-set validation.
-        if !is_checked(ctx, index) && matches!(ctx.units[index].kind, Kind::Bin | Kind::Test) {
-            let mut total_bytes = 0u64;
-            for path in &paths {
-                total_bytes = total_bytes.saturating_add(fs::metadata(path)?.len());
+        if is_oversized_executable(ctx, index, &result.res, cache.max_executable_bytes())? {
+            if ctx.verbose {
+                eprintln!(
+                    "corgi: skipping remote upload of {label} (exceeds max-executable-bytes={})",
+                    cache.max_executable_bytes()
+                );
             }
-            if total_bytes > cache.max_executable_bytes() {
-                if ctx.verbose {
-                    eprintln!(
-                        "corgi: skipping remote upload of {label} ({total_bytes} bytes exceeds max-executable-bytes={})",
-                        cache.max_executable_bytes()
-                    );
-                }
-                return Ok(PreparedPublication::SkippedExecutable);
-            }
+            return Ok(PreparedPublication::SkippedExecutable);
         }
         let record = make_record(ctx, index, results, &result.action, result.res.clone());
         validate(ctx, index, &record)?;

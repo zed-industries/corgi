@@ -15,6 +15,7 @@ mod report;
 mod sandbox;
 mod self_update;
 mod store;
+mod store_limits;
 mod windows;
 mod zig;
 
@@ -173,7 +174,8 @@ fn real_main() -> Result<()> {
             Ok(())
         }
         command => {
-            let store = store::Store::new(store_root)?;
+            let store =
+                store::Store::new(store_root)?.with_limits(store_limits::StoreLimits::from_env()?);
             let run_build = |store: store::Store,
                              args: cli::BuildArgs,
                              workspace: bool,
