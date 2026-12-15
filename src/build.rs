@@ -643,6 +643,8 @@ pub struct Ctx {
     zig: Option<ZigRuntime>,
     /// Emit a per-unit timing report (target/corgi-timings/).
     timings: bool,
+    /// Skip exporting built binaries and debug objects into target/.
+    no_export: bool,
     /// Effective per-unit incremental mode, shared by identity planning and execution.
     incremental: Vec<bool>,
     /// GNU-make jobserver: caps machine-wide compiler parallelism at
@@ -5520,6 +5522,8 @@ pub struct BuildOpts {
     pub clippy_args: Vec<String>,
     pub timings: bool,
     pub no_incremental: bool,
+    /// Skip exporting built binaries and libraries into target/.
+    pub no_export: bool,
     /// Reject dependency resolution that would update the project's lockfile.
     pub locked: bool,
     /// Report exported artifacts using Cargo's JSON message format.
@@ -5997,6 +6001,7 @@ fn build_inner(
         clippy_args,
         timings,
         no_incremental,
+        no_export,
         locked,
         json,
         no_run,
@@ -7171,6 +7176,7 @@ fn build_inner(
         build_std,
         zig: zig_runtime,
         timings,
+        no_export,
         incremental,
         jobserver: jobserver::Client::new(jobs).context("creating jobserver")?,
         jobs,
@@ -7249,7 +7255,7 @@ fn build_inner(
             report_stage_start = begin_report_stage(&recorder, "export");
 
             let exports_harnesses = matches!(mode, Mode::Test | Mode::Bench)
-                || (matches!(mode, Mode::Build) && targets.includes_harnesses());
+                || (matches!(mode, Mode::Build) && !no_export && targets.includes_harnesses());
             if exports_harnesses {
                 fs::create_dir_all("/tmp/corgi/target-tmp")
                     .context("creating CARGO_TARGET_TMPDIR")?;
@@ -7311,7 +7317,8 @@ fn build_inner(
             let requested_outputs = requested_units(&ctx);
             for (i, u) in ctx.units.iter().enumerate() {
                 let mut filenames = Vec::new();
-                if !matches!(mode, Mode::Build | Mode::Run | Mode::Test | Mode::Bench) {
+                if no_export || !matches!(mode, Mode::Build | Mode::Run | Mode::Test | Mode::Bench)
+                {
                     break;
                 }
                 if matches!(u.kind, Kind::Bin)
@@ -8323,7 +8330,9 @@ impl Ctx {
         // Build scripts and host libraries have no final root-export step.
         // Give their debug maps a matching workspace materialization too.
         let unit = &self.units[index];
-        if matches!(unit.kind, Kind::Bsc) || (matches!(unit.kind, Kind::Lib) && unit.host) {
+        if !self.no_export
+            && (matches!(unit.kind, Kind::Bsc) || (matches!(unit.kind, Kind::Lib) && unit.host))
+        {
             if let ActionSpec::Compile(spec) = &self.action_plans[index].template {
                 if let Some(binary) = &spec.debug_binary {
                     if !res

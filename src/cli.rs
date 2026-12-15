@@ -238,6 +238,10 @@ pub struct BuildArgs {
     #[arg(long)]
     pub locked: bool,
 
+    /// Skip exporting built binaries and libraries into target/ (build only)
+    #[arg(long)]
+    pub no_export: bool,
+
     /// Emit Cargo-compatible JSON for exported artifacts (build only)
     #[arg(long, value_enum, default_value = "human")]
     pub message_format: MessageFormat,
@@ -1092,5 +1096,14 @@ mod tests {
             args.files,
             vec![PathBuf::from("build.json"), PathBuf::from("test.json")]
         );
+    }
+
+    #[test]
+    fn no_export_flag_parses_for_build() {
+        let cli = Cli::try_parse_from(["corgi", "build", "--no-export"]).unwrap();
+        let Some(Command::Build(args)) = cli.command else {
+            panic!("build command not parsed");
+        };
+        assert!(args.build.no_export);
     }
 }

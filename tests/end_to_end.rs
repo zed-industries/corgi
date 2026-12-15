@@ -1064,6 +1064,50 @@ fn build_tests_json_reports_exported_harness() {
 }
 
 #[test]
+fn build_no_export_caches_without_copying_binary_to_target() {
+    let directory = TestDirectory::new("no-export");
+    fs::create_dir_all(directory.path.join("src")).unwrap();
+    fs::copy(
+        std::env::current_dir().unwrap().join("rust-toolchain.toml"),
+        directory.path.join("rust-toolchain.toml"),
+    )
+    .unwrap();
+    fs::write(directory.path.join("corgi.toml"), "").unwrap();
+    fs::write(
+        directory.path.join("Cargo.toml"),
+        format!(
+            "[package]\nname = {:?}\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            directory.package_name
+        ),
+    )
+    .unwrap();
+    fs::write(
+        directory.path.join("src/main.rs"),
+        "fn main() { println!(\"hello from no-export\"); }\n",
+    )
+    .unwrap();
+
+    run_corgi(&directory.path, "build", ["--no-export"]);
+    let binary = directory
+        .path
+        .join("target/debug")
+        .join(&directory.package_name);
+    assert!(
+        !binary.exists(),
+        "--no-export must not copy the binary into target/debug"
+    );
+
+    // Subsequent normal build should reuse the cached link and export the binary.
+    let second = run_corgi(&directory.path, "build", []);
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains("0 executed"),
+        "expected cached build after --no-export, got: {stderr}"
+    );
+    assert!(binary.is_file(), "normal build should export the binary");
+}
+
+#[test]
 fn build_std_compiles_and_exports_a_wasm_library() {
     let directory = TestDirectory::new("build-std");
     let workspace = directory.path.join("workspace");

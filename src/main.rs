@@ -199,6 +199,14 @@ fn real_main() -> Result<()> {
                     "--message-format=json is supported by `corgi build` only"
                 );
                 anyhow::ensure!(
+                    !args.no_export || matches!(mode, build::Mode::Build),
+                    "--no-export is supported by `corgi build` only"
+                );
+                anyhow::ensure!(
+                    !args.no_export || args.message_format == cli::MessageFormat::Human,
+                    "--no-export cannot be combined with --message-format=json"
+                );
+                anyhow::ensure!(
                     !args.upload
                         || matches!(
                             mode,
@@ -242,6 +250,7 @@ fn real_main() -> Result<()> {
                         clippy_args,
                         timings: args.timings,
                         no_incremental: args.no_incremental,
+                        no_export: args.no_export,
                         locked: args.locked,
                         json: args.message_format == cli::MessageFormat::Json,
                         no_run,
