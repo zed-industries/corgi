@@ -21,7 +21,7 @@ use std::{
 };
 
 pub const NAMESPACE: &str = "corgi/v4";
-pub const PUT_CONCURRENCY: usize = 8;
+pub const PUT_CONCURRENCY: usize = 16;
 
 /// Scale remote GET workers for network-bound R2 hydration while staying ahead
 /// of local compiler threads.

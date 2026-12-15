@@ -240,8 +240,8 @@ fn cache_publication_bounds_parallel_uploads() {
     fixture.run(&["build", "--upload"]);
     let peak = fixture.remote.objects.lock().unwrap().peak_puts;
     assert!(
-        (2..=8).contains(&peak),
-        "expected 2–8 concurrent PUTs, got {peak}"
+        (2..=16).contains(&peak),
+        "expected 2–16 concurrent PUTs, got {peak}"
     );
 }
 

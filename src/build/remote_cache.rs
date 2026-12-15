@@ -4,7 +4,7 @@
 //! none of its dependency artifacts or read-set manifests were downloaded.
 use super::*;
 use std::fs::OpenOptions;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Record {
@@ -598,6 +598,56 @@ fn publish_entries_in_dependency_order(
         }
     }
 
+    // Pre-fetch all unique external dependency records in parallel across GET
+    // workers so top-level crates with hundreds of cached transitive
+    // dependencies don't stall on serial per-dependency RTTs during upload.
+    let mut unique_external_keys: Vec<&str> = external_deps
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !initial_conflicts.contains(&entries[*idx].record.remote_key))
+        .flat_map(|(_, deps)| deps.iter().map(|(key, _)| key.as_str()))
+        .filter(|key| !initial_conflicts.contains(*key))
+        .collect();
+    unique_external_keys.sort_unstable();
+    unique_external_keys.dedup();
+
+    let external_records: HashMap<String, std::result::Result<Option<Record>, String>> =
+        if unique_external_keys.is_empty() {
+            HashMap::new()
+        } else {
+            let next_ext = AtomicUsize::new(0);
+            let fetched: Mutex<HashMap<String, std::result::Result<Option<Record>, String>>> =
+                Mutex::new(HashMap::with_capacity(unique_external_keys.len()));
+            let inspect_workers = crate::remote::get_concurrency().min(unique_external_keys.len());
+            std::thread::scope(|scope| {
+                for _ in 0..inspect_workers {
+                    let unique_external_keys = &unique_external_keys;
+                    let next_ext = &next_ext;
+                    let fetched = &fetched;
+                    scope.spawn(move || loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let pos = next_ext.fetch_add(1, Ordering::Relaxed);
+                        let Some(&ext_key) = unique_external_keys.get(pos) else {
+                            return;
+                        };
+                        let outcome = match cache.inspect_record(ext_key, cancel) {
+                            Ok(Some(bytes)) => Ok(serde_json::from_slice::<Record>(&bytes).ok()),
+                            Ok(None) => Ok(None),
+                            Err(error) => Err(format!("{error:#}")),
+                        };
+                        fetched.lock().unwrap().insert(ext_key.to_owned(), outcome);
+                    });
+                }
+            });
+            fetched.into_inner().unwrap()
+        };
+
+    if cancel.load(Ordering::Relaxed) {
+        return (0, Vec::new());
+    }
+
     struct OrderState {
         ready: VecDeque<usize>,
         indeg: Vec<usize>,
@@ -622,14 +672,13 @@ fn publish_entries_in_dependency_order(
         errors: Vec::new(),
     });
     let cv = Condvar::new();
-    let external_cache: Mutex<HashMap<String, Option<Record>>> = Mutex::new(HashMap::new());
     let workers = crate::remote::PUT_CONCURRENCY.min(n);
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let state = &state;
             let cv = &cv;
-            let external_cache = &external_cache;
+            let external_records = &external_records;
             let rdeps = &rdeps;
             let external_deps = &external_deps;
             scope.spawn(move || loop {
@@ -659,33 +708,9 @@ fn publish_entries_in_dependency_order(
 
                 if !skip_due_to_conflict && !external_deps[idx].is_empty() {
                     for (ext_key, expected_hash) in &external_deps[idx] {
-                        let cached_record = {
-                            external_cache.lock().unwrap().get(ext_key).cloned()
-                        };
-                        let inspected = match cached_record {
-                            Some(record) => Ok(record),
-                            None => match cache.inspect_record(ext_key, cancel) {
-                                Ok(Some(bytes)) => {
-                                    let parsed = serde_json::from_slice::<Record>(&bytes).ok();
-                                    external_cache
-                                        .lock()
-                                        .unwrap()
-                                        .insert(ext_key.clone(), parsed.clone());
-                                    Ok(parsed)
-                                }
-                                Ok(None) => {
-                                    external_cache
-                                        .lock()
-                                        .unwrap()
-                                        .insert(ext_key.clone(), None);
-                                    Ok(None)
-                                }
-                                Err(error) => Err(error),
-                            },
-                        };
-                        match inspected {
-                            Ok(Some(existing)) => {
-                                if !record_artifact_matches(&existing, expected_hash) {
+                        match external_records.get(ext_key.as_str()) {
+                            Some(Ok(Some(existing))) => {
+                                if !record_artifact_matches(existing, expected_hash) {
                                     eprintln!(
                                         "corgi warning: skipping cache publication of {} (remote dependency {} holds a different artifact variant)",
                                         entry.label,
@@ -696,11 +721,11 @@ fn publish_entries_in_dependency_order(
                                     break;
                                 }
                             }
-                            Ok(None) => {}
-                            Err(error) => {
+                            Some(Ok(None)) | None => {}
+                            Some(Err(error)) => {
                                 let mut guard = state.lock().unwrap();
                                 guard.errors.push(format!(
-                                    "inspecting remote dependency for {}: {error:#}",
+                                    "inspecting remote dependency for {}: {error}",
                                     entry.label
                                 ));
                                 skip_due_to_conflict = true;
