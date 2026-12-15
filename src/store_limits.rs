@@ -226,6 +226,10 @@ fn cap_store_size(store: &Store, max_bytes: u64, trimmed: &mut Trimmed) -> Resul
     let target = max_bytes / 100 * TRIM_TARGET_PERCENT;
     let mut entries = Vec::new();
     for shard in list_directory(&store.root.join("cache"))? {
+        // `cache/` also holds files such as the daily trim marker.
+        if !shard.is_dir() {
+            continue;
+        }
         for path in list_directory(&shard)? {
             let Ok(metadata) = fs::symlink_metadata(&path) else {
                 continue;

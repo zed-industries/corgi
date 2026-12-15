@@ -514,6 +514,80 @@ fn oversized_executable_ttl_removes_executables_unused_past_the_ttl() {
 }
 
 #[test]
+fn store_size_cap_is_enforced_after_a_failed_build() {
+    let fixture = Fixture::new("store-size-cap");
+    fixture.write(
+        "tests/flaky.rs",
+        "#[test]\nfn flaky() { assert!(std::env::var_os(\"CORGI_TEST_FAIL\").is_none()); }\n",
+    );
+    fixture.run(&["test", "--test", "flaky"]);
+    let usage = store_usage(&fixture.store);
+    let evictable = evictable_cache_bytes(&fixture.store);
+    assert!(evictable > 0, "the first build populates the cache");
+
+    let cap = usage - evictable / 2;
+    let output = fixture
+        .command(&["test", "--test", "flaky", "--force"])
+        .env("CORGI_TEST_FAIL", "1")
+        .env("CORGI_STORE_MAX_SIZE", cap.to_string())
+        .output()
+        .unwrap();
+
+    assert_failure(&output, "failing test run with a store size cap");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("to stay under CORGI_STORE_MAX_SIZE"),
+        "{stderr}"
+    );
+    assert!(
+        evictable_cache_bytes(&fixture.store) < evictable,
+        "least recently used cache entries are evicted"
+    );
+    assert!(
+        store_usage(&fixture.store) <= cap || stderr.contains("still uses"),
+        "the store fits the cap, or Corgi explains what keeps it above: {stderr}"
+    );
+}
+
+/// Store size with each hard-linked inode counted once, as the size cap counts it.
+fn store_usage(store: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![store.to_path_buf()];
+    let mut total = 0;
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let metadata = entry.as_ref().unwrap().metadata().unwrap();
+            if metadata.is_dir() {
+                pending.push(entry.unwrap().path());
+            } else if metadata.is_file() && seen.insert((metadata.dev(), metadata.ino())) {
+                total += metadata.len();
+            }
+        }
+    }
+    total
+}
+
+/// Bytes in `cache/` that are linked nowhere else, which the size cap may evict.
+fn evictable_cache_bytes(store: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let mut total = 0;
+    for shard in fs::read_dir(store.join("cache")).unwrap() {
+        let shard = shard.unwrap().path();
+        if !shard.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(shard).unwrap() {
+            let metadata = entry.unwrap().metadata().unwrap();
+            if metadata.is_file() && metadata.nlink() == 1 {
+                total += metadata.len();
+            }
+        }
+    }
+    total
+}
+
+#[test]
 fn max_executable_bytes_skips_oversized_executables_but_publishes_libs_and_test_runs() {
     let fixture = Fixture::new("remote-exe-cap");
     fixture.write(

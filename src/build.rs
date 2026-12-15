@@ -5879,14 +5879,6 @@ pub fn build(store: Store, dir: &Path, mut opts: BuildOpts) -> Result<()> {
     let json = opts.json;
     let limits = store.limits();
     let mut result = build_inner(store, dir, opts, host_platform, Arc::clone(&recorder));
-    // Failed builds write to the store too, so limits apply whatever the outcome.
-    if !limits.is_unlimited() {
-        let enforced = Store::new(store_root.clone())
-            .and_then(|store| crate::store_limits::enforce(&store.with_limits(limits)));
-        if let Err(error) = enforced {
-            eprintln!("corgi warning: could not enforce store limits: {error:#}");
-        }
-    }
     if json {
         // Keep the build's own error, and still record the run, if stdout is gone.
         if let Err(error) = cargo_messages::finished(result.is_ok()) {
@@ -5965,6 +5957,15 @@ pub fn build(store: Store, dir: &Path, mut opts: BuildOpts) -> Result<()> {
             }
         }
         Err(error) => eprintln!("corgi warning: could not write timing report: {error:#}"),
+    }
+    // Last, so the report above counts too; failed builds write to the store
+    // as well, so limits apply whatever the outcome.
+    if !limits.is_unlimited() {
+        let enforced = Store::new(store_root)
+            .and_then(|store| crate::store_limits::enforce(&store.with_limits(limits)));
+        if let Err(error) = enforced {
+            eprintln!("corgi warning: could not enforce store limits: {error:#}");
+        }
     }
     result
 }
