@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    os::unix::fs::{symlink, PermissionsExt},
+    os::unix::fs::{symlink, MetadataExt, PermissionsExt},
     process::Stdio,
     sync::{atomic::AtomicBool, Arc, Mutex},
     thread::{self, JoinHandle},
@@ -497,6 +497,24 @@ fn oversized_executable_ttl_removes_executables_unused_past_the_ttl() {
         })
         .collect();
     assert!(blobs.iter().all(|blob| blob.exists()), "{blobs:?}");
+    let inodes: Vec<_> = blobs
+        .iter()
+        .map(|blob| {
+            let metadata = fs::metadata(blob).unwrap();
+            (metadata.dev(), metadata.ino())
+        })
+        .collect();
+    let pool_links_to_blobs = || {
+        fs::read_dir(fixture.store.join("pool-link"))
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap())
+            .filter(|metadata| inodes.contains(&(metadata.dev(), metadata.ino())))
+            .count()
+    };
+    assert!(
+        pool_links_to_blobs() > 0,
+        "builds link executables into pool-link/"
+    );
 
     let expired = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
     for marker in &markers {
@@ -510,6 +528,11 @@ fn oversized_executable_ttl_removes_executables_unused_past_the_ttl() {
     assert!(
         blobs.iter().all(|blob| !blob.exists()),
         "expired executables are deleted: {blobs:?}"
+    );
+    assert_eq!(
+        pool_links_to_blobs(),
+        0,
+        "pool links go too, so the space is actually freed"
     );
 }
 
@@ -551,7 +574,6 @@ fn store_size_cap_is_enforced_after_a_failed_build() {
 
 /// Store size with each hard-linked inode counted once, as the size cap counts it.
 fn store_usage(store: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
     let mut seen = std::collections::HashSet::new();
     let mut pending = vec![store.to_path_buf()];
     let mut total = 0;
@@ -568,23 +590,37 @@ fn store_usage(store: &Path) -> u64 {
     total
 }
 
-/// Bytes in `cache/` that are linked nowhere else, which the size cap may evict.
+/// Bytes in `cache/` and the pools whose every link is there, which the size
+/// cap may evict.
 fn evictable_cache_bytes(store: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    let mut total = 0;
-    for shard in fs::read_dir(store.join("cache")).unwrap() {
-        let shard = shard.unwrap().path();
-        if !shard.is_dir() {
+    let mut directories: Vec<_> = fs::read_dir(store.join("cache"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect();
+    directories.extend(["pool-link", "pool-meta", "pool"].map(|name| store.join(name)));
+    let mut files = std::collections::HashMap::new();
+    for directory in directories {
+        let Ok(entries) = fs::read_dir(directory) else {
             continue;
-        }
-        for entry in fs::read_dir(shard).unwrap() {
+        };
+        for entry in entries {
             let metadata = entry.unwrap().metadata().unwrap();
-            if metadata.is_file() && metadata.nlink() == 1 {
-                total += metadata.len();
+            if metadata.is_file() {
+                let (_, _, found) = files.entry((metadata.dev(), metadata.ino())).or_insert((
+                    metadata.len(),
+                    metadata.nlink(),
+                    0,
+                ));
+                *found += 1;
             }
         }
     }
-    total
+    files
+        .values()
+        .filter(|(_, links, found)| links == found)
+        .map(|(len, _, _)| len)
+        .sum()
 }
 
 #[test]
