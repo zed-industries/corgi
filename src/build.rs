@@ -1713,6 +1713,9 @@ fn effective_profile_flags(unit: &Unit, checked: bool, lto: Lto) -> Vec<String> 
     if !profile.panic.is_empty() && profile.panic != "unwind" && !matches!(unit.kind, Kind::Test) {
         flags.push(format!("-Cpanic={}", profile.panic));
     }
+    // Cargo resolves profile and package overrides per unit. Keep these in
+    // the compiler identity, before the platform rustflags from configuration.
+    flags.extend_from_slice(&profile.rustflags);
     flags
 }
 

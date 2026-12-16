@@ -116,6 +116,9 @@ pub struct UgProfile {
     pub debuginfo: serde_json::Value,
     #[serde(default)]
     pub codegen_units: Option<u64>,
+    /// Cargo omits this field unless `profile-rustflags` supplies flags.
+    #[serde(default)]
+    pub rustflags: Vec<String>,
     #[serde(default)]
     pub debug_assertions: bool,
     #[serde(default)]
