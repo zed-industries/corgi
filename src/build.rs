@@ -1003,13 +1003,11 @@ impl WindowsRuntime {
             ("LIB".into(), self.config.lib_env()),
             ("BINDGEN_EXTRA_CLANG_ARGS".into(), self.bindgen_args.clone()),
         ];
-        for (variable, tool) in [
-            ("CC", "clang-cl"),
-            ("CXX", "clang-cl"),
-            ("AR", "llvm-lib"),
-            ("RC", "llvm-rc"),
-        ] {
-            environment.push((variable.into(), directory.join(tool).display().to_string()));
+        let target_environment = self.platform.replace('-', "_");
+        for (variable, tool) in self.config.build_script_tools() {
+            let path = directory.join(tool).display().to_string();
+            environment.push((variable.into(), path.clone()));
+            environment.push((format!("{variable}_{target_environment}"), path));
         }
         environment
     }
@@ -13004,17 +13002,6 @@ fn build_script_environment<'a>(
         let windows_directory = windows.env_directory(purpose);
         env.extend(windows.environment_for(windows_directory));
         let target_environment = windows.platform.replace('-', "_");
-        for (variable, tool) in [
-            ("CC", "clang-cl"),
-            ("CXX", "clang-cl"),
-            ("AR", "llvm-lib"),
-            ("RC", "llvm-rc"),
-        ] {
-            env.push((
-                format!("{variable}_{target_environment}"),
-                windows_directory.join(tool).display().to_string(),
-            ));
-        }
         let toolchain = windows_directory
             .join("toolchain.cmake")
             .display()

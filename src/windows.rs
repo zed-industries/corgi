@@ -2,7 +2,7 @@
 //! cross-compiling `*-pc-windows-msvc` targets from Linux hosts.
 //!
 //! Provisioning writes JSON beside copies of Corgi. These drivers dispatch
-//! before normal CLI initialization, using Zig's Clang (`--driver-mode=cl`),
+//! before normal CLI initialization, using Zig's Clang (GNU or CL driver),
 //! `zig lib`, `zig rc`, and Rust's bundled `lld-link` against a pinned `xwin`
 //! MSVC CRT + Windows SDK sysroot.
 
@@ -18,7 +18,7 @@ pub const SDK_VERSION: &str = "10.0.26100";
 pub const CRT_VERSION: &str = "14.44.17.14";
 pub const SDK_ARCHES: &str = "x86_64,aarch64";
 pub const CONFIG_FILE: &str = "windows-driver.json";
-pub const DRIVER_VERSION: &str = "corgi-windows-1";
+pub const DRIVER_VERSION: &str = "corgi-windows-2";
 
 pub const WRAPPERS: &[&str] = &[
     "clang-cl",
@@ -121,6 +121,23 @@ pub struct DriverConfig {
 }
 
 impl DriverConfig {
+    pub fn build_script_tools(&self) -> [(&'static str, &'static str); 4] {
+        // ARM64 dependencies use GNU assembly on non-Windows hosts. Let cc-rs
+        // see the GNU driver so build scripts request preprocessing and supply
+        // their target defines. Clang still targets the MSVC ABI and SDK.
+        let (cc, cxx) = if self.arch == "aarch64" {
+            ("clang", "clang++")
+        } else {
+            ("clang-cl", "clang-cl")
+        };
+        [
+            ("CC", cc),
+            ("CXX", cxx),
+            ("AR", "llvm-lib"),
+            ("RC", "llvm-rc"),
+        ]
+    }
+
     pub fn include_directories(&self) -> [PathBuf; 4] {
         [
             self.sdk.join("crt/include"),
@@ -349,7 +366,7 @@ fn plan(config: &DriverConfig, tool: &str, args: &[OsString]) -> Result<Invocati
             command.arg("-resource-dir").arg(&resource_dir);
             command.args(["-fms-compatibility", "-fms-extensions"]);
             for dir in config.include_directories() {
-                command.arg("-imsvc").arg(dir);
+                command.arg("-isystem").arg(dir);
             }
             command.arg("-fdebug-compilation-dir=.");
             if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
@@ -389,6 +406,32 @@ mod tests {
         assert!(is_supported_target("aarch64-pc-windows-msvc"));
         assert!(!is_supported_target("x86_64-pc-windows-gnu"));
         assert!(!is_supported_target("x86_64-unknown-linux-gnu"));
+    }
+
+    #[test]
+    fn arm64_build_scripts_get_gnu_clang_with_msvc_system_headers() {
+        let config = DriverConfig {
+            target: "aarch64-pc-windows-msvc".into(),
+            arch: "aarch64".into(),
+            ..test_config()
+        };
+        for (variable, tool) in config.build_script_tools() {
+            match variable {
+                "CC" => assert_eq!(tool, "clang"),
+                "CXX" => assert_eq!(tool, "clang++"),
+                _ => continue,
+            }
+            let Invocation::Command(command) = plan(&config, tool, &[]).unwrap() else {
+                panic!("expected a compiler command");
+            };
+            let args: Vec<_> = command.get_args().collect();
+            assert!(!args.contains(&OsStr::new("-imsvc")));
+            for dir in config.include_directories() {
+                assert!(args
+                    .windows(2)
+                    .any(|pair| pair == ["-isystem".as_ref(), dir.as_os_str()]));
+            }
+        }
     }
 
     #[test]
