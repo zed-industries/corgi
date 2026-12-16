@@ -178,12 +178,21 @@ lto = "thin"
 EOF
 cat > "$windows_fixture/corgi.toml" <<'EOF'
 [extra-inputs]
-windows-fixture = ["answer.c", "app.rc"]
+windows-fixture = ["answer.c", "app.rc", "neon.c", "arm64.s"]
 EOF
 cat > "$windows_fixture/answer.c" <<'EOF'
 #include <windows.h>
 #include <stdint.h>
 int32_t win_answer(void) { return 42; }
+EOF
+cat > "$windows_fixture/neon.c" <<'EOF'
+#include <arm_neon.h>
+uint16x8_t add(uint16x8_t a, uint16x8_t b) { return a + b; }
+EOF
+cat > "$windows_fixture/arm64.s" <<'EOF'
+#define RETURN ret
+.text
+RETURN
 EOF
 cat > "$windows_fixture/app.rc" <<'EOF'
 1 VERSIONINFO
@@ -211,6 +220,17 @@ fn main() {
         .unwrap()
         .success());
     println!("cargo::rustc-link-arg={}", object.display());
+
+    if env::var("TARGET").unwrap() == "aarch64-pc-windows-msvc" {
+        // cc-rs needs GNU assembly preprocessing and Clang's NEON vector types.
+        let cc = env::var("CC_aarch64_pc_windows_msvc").unwrap();
+        assert!(!Command::new(&cc).arg("-?").output().unwrap().status.success());
+        assert!(Command::new(&cc)
+            .args(["-xassembler-with-cpp", "-c", "arm64.s", "-o"])
+            .arg(out_dir.join("arm64.obj"))
+            .status().unwrap().success());
+        assert!(Command::new(&cc).args(["-fsyntax-only", "neon.c"]).status().unwrap().success());
+    }
 
     let rc = env::var("RC").unwrap();
     let probe = Command::new(&rc).args(["-V", "/?"]).output().unwrap();

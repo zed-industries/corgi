@@ -1004,10 +1004,25 @@ impl WindowsRuntime {
             ("BINDGEN_EXTRA_CLANG_ARGS".into(), self.bindgen_args.clone()),
         ];
         let target_environment = self.platform.replace('-', "_");
-        for (variable, tool) in self.config.build_script_tools() {
-            let path = directory.join(tool).display().to_string();
-            environment.push((variable.into(), path.clone()));
-            environment.push((format!("{variable}_{target_environment}"), path));
+        for (variable, tool) in [
+            ("CC", "clang-cl"),
+            ("CXX", "clang-cl"),
+            ("AR", "llvm-lib"),
+            ("RC", "llvm-rc"),
+        ] {
+            // Direct consumers of CC/CXX expect CL flags. cc-rs prefers the
+            // target-specific variables and detects the driver, so it can use
+            // GNU assembly preprocessing on ARM64 without changing the ABI.
+            let target_tool = match (self.config.arch.as_str(), variable) {
+                ("aarch64", "CC") => "clang",
+                ("aarch64", "CXX") => "clang++",
+                _ => tool,
+            };
+            environment.push((variable.into(), directory.join(tool).display().to_string()));
+            environment.push((
+                format!("{variable}_{target_environment}"),
+                directory.join(target_tool).display().to_string(),
+            ));
         }
         environment
     }

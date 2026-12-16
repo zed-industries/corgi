@@ -121,23 +121,6 @@ pub struct DriverConfig {
 }
 
 impl DriverConfig {
-    pub fn build_script_tools(&self) -> [(&'static str, &'static str); 4] {
-        // ARM64 dependencies use GNU assembly on non-Windows hosts. Let cc-rs
-        // see the GNU driver so build scripts request preprocessing and supply
-        // their target defines. Clang still targets the MSVC ABI and SDK.
-        let (cc, cxx) = if self.arch == "aarch64" {
-            ("clang", "clang++")
-        } else {
-            ("clang-cl", "clang-cl")
-        };
-        [
-            ("CC", cc),
-            ("CXX", cxx),
-            ("AR", "llvm-lib"),
-            ("RC", "llvm-rc"),
-        ]
-    }
-
     pub fn include_directories(&self) -> [PathBuf; 4] {
         [
             self.sdk.join("crt/include"),
@@ -408,32 +391,6 @@ mod tests {
         assert!(is_supported_target("aarch64-pc-windows-msvc"));
         assert!(!is_supported_target("x86_64-pc-windows-gnu"));
         assert!(!is_supported_target("x86_64-unknown-linux-gnu"));
-    }
-
-    #[test]
-    fn arm64_build_scripts_get_gnu_clang_with_msvc_system_headers() {
-        let config = DriverConfig {
-            target: "aarch64-pc-windows-msvc".into(),
-            arch: "aarch64".into(),
-            ..test_config()
-        };
-        for (variable, tool) in config.build_script_tools() {
-            match variable {
-                "CC" => assert_eq!(tool, "clang"),
-                "CXX" => assert_eq!(tool, "clang++"),
-                _ => continue,
-            }
-            let Invocation::Command(command) = plan(&config, tool, &[]).unwrap() else {
-                panic!("expected a compiler command");
-            };
-            let args: Vec<_> = command.get_args().collect();
-            assert!(!args.contains(&OsStr::new("-imsvc")));
-            for dir in config.include_directories() {
-                assert!(args
-                    .windows(2)
-                    .any(|pair| pair == [OsStr::new("-idirafter"), dir.as_os_str()]));
-            }
-        }
     }
 
     #[test]
