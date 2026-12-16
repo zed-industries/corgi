@@ -5369,12 +5369,12 @@ fn thin_lto_builds_and_runs_across_crate_boundaries() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|flag| flag == "-Cembed-bitcode=yes"));
+        .any(|flag| flag == "-Clinker-plugin-lto"));
     assert!(lto_middle["key"]["inputs"]["profile_flags"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|flag| flag == "-Cembed-bitcode=yes"));
+        .any(|flag| flag == "-Clinker-plugin-lto"));
     assert!(lto_app["key"]["inputs"]["profile_flags"]
         .as_array()
         .unwrap()
@@ -5382,7 +5382,7 @@ fn thin_lto_builds_and_runs_across_crate_boundaries() {
         .any(|flag| flag == "-Clto=thin"));
 
     // Disabling LTO must produce distinct flags and keys for the binary (-Clto)
-    // and its transitive dependencies (-Cembed-bitcode=yes vs no).
+    // and its transitive dependencies (bitcode only vs object code).
     let no_lto = invoke_corgi_with_store(
         &workspace,
         "build",
