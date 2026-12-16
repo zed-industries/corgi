@@ -93,6 +93,34 @@ done
 readelf -h "$temp_root/cross-target/aarch64-unknown-linux-gnu/debug/native-fixture" \
   | grep -q 'Machine:.*AArch64'
 
+# A generic function is emitted in the caller's compilation unit, but its
+# line table must still point to the defining crate, not app/dep/src/lib.rs.
+symbols="$temp_root/symbols"
+mkdir -p "$symbols"/{app,dep}/src
+cp rust-toolchain.toml "$symbols/"
+cat > "$symbols/Cargo.toml" <<'EOF'
+[workspace]
+members = ["app", "dep"]
+resolver = "2"
+EOF
+for package in app dep; do
+  printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$package" > "$symbols/$package/Cargo.toml"
+done
+printf '[dependencies]\ndep = { path = "../dep" }\n' >> "$symbols/app/Cargo.toml"
+echo 'fn main() { dep::symbol_probe(42); }' > "$symbols/app/src/main.rs"
+echo '#[inline(never)] pub fn symbol_probe<T: std::fmt::Debug>(value: T) { println!("{value:?}"); }' > "$symbols/dep/src/lib.rs"
+(
+  cd "$symbols"
+  cargo generate-lockfile --offline
+  "$self_bin" build -p app
+  address=$(nm target/debug/app | awk '/symbol_probe/ {print $1}')
+  location=$(addr2line -e target/debug/app "$address")
+  test "$(realpath "${location%:*}")" = "$symbols/dep/src/lib.rs" || {
+    echo "unexpected source location for dep::symbol_probe: $location" >&2
+    exit 1
+  }
+)
+
 # Cross-compiling from Linux to macOS uses the pinned macOS SDK, Zig clang,
 # Rust's ld64.lld, and Darwin compiler-rt without host Xcode or Metal.
 darwin_fixture="$temp_root/darwin-fixture"
@@ -175,6 +203,7 @@ edition = "2021"
 
 [profile.release]
 lto = "thin"
+debug = "line-tables-only"
 EOF
 cat > "$windows_fixture/corgi.toml" <<'EOF'
 [extra-inputs]
@@ -247,6 +276,7 @@ fn main() {
         .unwrap()
         .success());
     println!("cargo::rustc-link-arg={}", resource.display());
+    println!("cargo::rustc-link-arg-bin=windows-fixture=/STACK:8388608");
 }
 EOF
 cat > "$windows_fixture/src/main.rs" <<'EOF'
@@ -284,9 +314,15 @@ for target, machine in expected.items():
         assert data[pe_offset:pe_offset + 4] == b"PE\0\0", f"{exe}: missing PE signature"
         actual_machine = struct.unpack_from("<H", data, pe_offset + 4)[0]
         assert actual_machine == machine, f"{exe}: expected machine {machine:#x}, got {actual_machine:#x}"
-    pdb = root / target / "debug" / "windows_fixture.pdb"
-    assert pdb.is_file(), f"missing debug PDB at {pdb}"
-    assert pdb.read_bytes().startswith(b"Microsoft C/C++ MSF 7.00"), f"{pdb}: invalid MSF PDB header"
+        stack = struct.unpack_from("<Q", data, pe_offset + 24 + 72)[0]
+        assert stack == 8388608, f"{exe}: binary-specific /STACK ignored: {stack}"
+        pdb = exe.with_name("windows_fixture.pdb")
+        assert pdb.is_file(), f"missing PDB at {pdb}"
+        assert pdb.read_bytes().startswith(b"Microsoft C/C++ MSF 7.00"), f"{pdb}: invalid MSF PDB header"
+        # The CodeView record stores a GUID and age before the NUL-terminated PDB name.
+        codeview = data.index(b"RSDS")
+        name = data[codeview + 24:].split(b"\0", 1)[0]
+        assert name == pdb.name.encode(), f"{exe}: expected {pdb.name}, got {name!r}"
 EOF
 
 # A declared [libraries] sysroot: the build script finds zlib through Corgi's

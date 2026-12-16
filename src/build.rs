@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 /// Cache compatibility version, including the Corgi executable copied into tool wrappers.
 /// Bump when build or wrapper behavior changes invalidate cached outputs; executable
 /// bytes and installation paths deliberately do not participate in cache identity.
-const TOOL_VERSION: &str = "corgi/0.32";
+const TOOL_VERSION: &str = "corgi/0.33";
 static NEXT_PIN_WRITE: AtomicU64 = AtomicU64::new(0);
 
 macro_rules! status {
@@ -179,7 +179,8 @@ struct BuildScriptOut {
     envs: Vec<(String, String)>,
     link_libs: Vec<String>,
     link_search: Vec<String>,
-    link_args: Vec<String>,
+    // Optional binary selector and argument, in build script emission order.
+    link_args: Vec<(Option<String>, String)>,
     metadata: Vec<(String, String)>,
     stdout: String,
 }
@@ -1548,14 +1549,27 @@ mod extra_input_tests {
     }
 }
 
+// DWARF resolves relative paths (including inlined code from other crates)
+// against the consuming compilation unit's directory. Give workspace crates
+// a common "." after remapping, and key their workspace-relative source paths.
+// External packages must not depend on the location of the invoking workspace.
+fn compile_directory<'a>(workspace: &'a Path, package: &'a Path) -> &'a Path {
+    if package.starts_with(workspace) {
+        workspace
+    } else {
+        package
+    }
+}
+
 fn compile_identity(ctx: &Ctx, uidx: usize) -> (String, String, String) {
     let unit = &ctx.units[uidx];
     let target = &unit.target;
     let crate_name = target.name.replace('-', "_");
     let crate_type = unit_crate_type(unit);
     let package_root = ctx.meta.packages[unit.pkg].root();
+    let compile_dir = compile_directory(Path::new(&ctx.workspace_root), &package_root);
     let source = Path::new(&target.src_path)
-        .strip_prefix(&package_root)
+        .strip_prefix(compile_dir)
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| target.src_path.clone());
     (crate_name, crate_type, source)
@@ -2260,6 +2274,14 @@ fn compute_action_plans(ctx: &Ctx, export_only: Option<&Path>) -> Result<Vec<Act
             } else {
                 ctx.target_rustflags.clone()
             };
+            if crate::windows::is_supported_target(&platform)
+                && is_linking(ctx, index)
+                && crate_type == "bin"
+            {
+                // rustc stages a hashed PDB, but debuggers look beside the exported
+                // executable. Record the exported basename in the PE and action key.
+                rustflags.push(format!("-Clink-arg=/PDBALTPATH:{crate_name}.pdb"));
+            }
             if ctx.build_std {
                 rustflags.extend(["-Z".to_string(), "unstable-options".to_string()]);
             }
@@ -8474,7 +8496,7 @@ impl Ctx {
         export(output, &destination, true, &objects)?;
         if output.name.ends_with(".exe") {
             if let Some(pdb) = res.outputs.iter().find(|o| o.name.ends_with(".pdb")) {
-                let pdb_name = format!("{}.pdb", self.units[index].target.name.replace('-', "_"));
+                let pdb_name = format!("{}.pdb", spec.crate_name);
                 let pdb_destination = destination.with_file_name(pdb_name);
                 export(pdb, &pdb_destination, false, &[])?;
             }
@@ -12323,12 +12345,7 @@ fn compile(
     let crate_name = &spec.crate_name;
     let crate_type = spec.crate_type.as_str();
     let clippy_action = spec.clippy.is_some();
-    // Every invocation spells its source relative to the package root. Using
-    // the invoking workspace as cwd would make the same package's rustc input
-    // `src/lib.rs` when built directly but an absolute path when reached as a
-    // dependency of another workspace, producing different artifacts and
-    // defeating the location-independent action key.
-    let compile_dir = &pkg_root;
+    let compile_dir = compile_directory(Path::new(&ctx.workspace_root), &pkg_root);
     let src_rel = &spec.source;
 
     let self_checked = is_checked(ctx, uidx);
@@ -12389,9 +12406,7 @@ fn compile(
     check_cfgs.extend(bs.check_cfgs.iter().cloned());
 
     let mut link_search: Vec<String> = bs.link_search.clone();
-    let mut link_args: Vec<String> = Vec::new();
     if matches!(unit.kind, Kind::Bin) {
-        link_args = bs.link_args.clone();
         // native lib search paths from all transitive build scripts must be
         // visible when linking the final binary
         for i in dependency_closure(ctx, unit.deps.iter().map(|dependency| dependency.unit)) {
@@ -12743,8 +12758,12 @@ fn compile(
     for s in &link_search {
         cmd.arg("-L").arg(s);
     }
-    for a in &link_args {
-        cmd.arg(format!("-Clink-arg={a}"));
+    if matches!(unit.kind, Kind::Bin) {
+        for (binary, arg) in &bs.link_args {
+            if binary.as_ref().is_none_or(|name| name == &target.name) {
+                cmd.arg(format!("-Clink-arg={arg}"));
+            }
+        }
     }
     if cap_lints {
         cmd.arg("--cap-lints").arg("allow");
@@ -14031,7 +14050,14 @@ fn parse_directives(stdout: &str, warnings: &mut Vec<String>) -> Result<BuildScr
                     i += 1;
                 }
             }
-            "rustc-link-arg" | "rustc-link-arg-bins" => bs.link_args.push(v.to_string()),
+            "rustc-link-arg" | "rustc-link-arg-bins" => bs.link_args.push((None, v.to_string())),
+            "rustc-link-arg-bin" => {
+                let (binary, arg) = v
+                    .split_once('=')
+                    .context("expected rustc-link-arg-bin=BIN=FLAG")?;
+                bs.link_args
+                    .push((Some(binary.to_string()), arg.to_string()));
+            }
             "warning" => warnings.push(v.to_string()),
             "error" => bail!("build script error: {v}"),
             "metadata" => {
