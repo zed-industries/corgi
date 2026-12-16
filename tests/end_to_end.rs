@@ -1500,6 +1500,73 @@ fn run_and_test_reuse_equivalent_compilation_units() {
 }
 
 #[test]
+fn build_scripts_use_the_inherited_profile_root() {
+    let directory = TestDirectory::new("build-script-profile");
+    let workspace = directory.path.join("workspace");
+    let store = shared_store(&directory);
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        format!(
+            "[package]\nname = {:?}\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [profile.dist]\ninherits = \"release\"\n\
+             [profile.ship]\ninherits = \"dist\"\n\
+             [profile.optimized]\ninherits = \"dev\"\nopt-level = 3\n",
+            directory.package_name
+        ),
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rustc-env=ROOT_PROFILE={}", std::env::var("PROFILE").unwrap());
+        }"#,
+    )
+    .unwrap();
+    // Force a fresh root action so a shared store cannot skip the script probe.
+    fs::write(
+        workspace.join("src/main.rs"),
+        format!(
+            "// {:?}\nfn main() {{ print!(\"{{}}\", env!(\"ROOT_PROFILE\")); }}",
+            directory.path
+        ),
+    )
+    .unwrap();
+
+    let mut release_environment = None;
+    for (profile, expected) in [
+        ("release", "release"),
+        ("ship", "release"),
+        ("optimized", "debug"),
+    ] {
+        let output = invoke_corgi_with_store(&workspace, "build", ["--profile", profile], &store);
+        assert_success(&output, profile);
+        let path = workspace
+            .join("target")
+            .join(profile)
+            .join(executable_name(&directory.package_name));
+        let binary = Command::new(path).output().unwrap();
+        assert_success(&binary, profile);
+        assert_eq!(String::from_utf8(binary.stdout).unwrap(), expected);
+        if expected == "release" {
+            let report = report_for_workspace(&store, &workspace);
+            let script = report_unit(&report, &directory.package_name, "run_build_script");
+            let environment = &script["key"]["inputs"]["effective_environment_hash"];
+            if let Some(previous) = &release_environment {
+                assert_eq!(environment, previous);
+                // Darwin keys the script executable by its embedded debug-map
+                // path, which includes the profile's output directory.
+                if !cfg!(target_vendor = "apple") {
+                    assert_eq!(script["cache"]["result"], "hit");
+                }
+            } else {
+                release_environment = Some(environment.clone());
+            }
+        }
+    }
+}
+
+#[test]
 fn named_profiles_key_compilation_settings_not_names() {
     let directory = TestDirectory::new("named-profile-action-identity");
     let workspace = directory.path.join("workspace");

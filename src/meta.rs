@@ -167,15 +167,6 @@ impl UgProfile {
         !matches!(self.lto.as_str(), "" | "false" | "off" | "none")
     }
 
-    /// Cargo's PROFILE env value for build scripts.
-    pub fn env_name(&self) -> &'static str {
-        if matches!(self.name.as_str(), "release" | "bench") {
-            "release"
-        } else {
-            "debug"
-        }
-    }
-
     /// The target/<dir> layout name (cargo maps dev/test to "debug").
     pub fn dir_name(&self) -> String {
         match self.name.as_str() {

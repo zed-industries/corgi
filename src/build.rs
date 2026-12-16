@@ -630,6 +630,8 @@ pub struct Ctx {
     /// target/<dir> layout name from the root units' resolved profile
     /// (cargo maps dev/test to "debug").
     profile_name: String,
+    /// Cargo exposes the inherited root, not the output directory, as PROFILE.
+    build_script_profile: &'static str,
     toolchain: ResolvedToolchain,
     toolchain_identity: String,
     /// Pinned tools resolved for injection: env var, store path,
@@ -3098,15 +3100,40 @@ fn lint_entries_to_flags(entries: &[LintEntry]) -> Result<LintFlags> {
     Ok(out)
 }
 
+fn workspace_manifest(meta: &Metadata) -> Result<toml::Table> {
+    let ws_path = Path::new(&meta.workspace_root).join("Cargo.toml");
+    let ws_text =
+        fs::read_to_string(&ws_path).with_context(|| format!("reading {}", ws_path.display()))?;
+    toml::from_str(&ws_text).with_context(|| format!("parsing {}", ws_path.display()))
+}
+
+/// Cargo validates inheritance but omits the profile root from --unit-graph.
+/// Neither optimization level nor debug assertions identify that root.
+fn build_script_profile<'a>(mut name: &'a str, manifest: &'a toml::Table) -> Result<&'static str> {
+    let profiles = manifest.get("profile").and_then(toml::Value::as_table);
+    for _ in 0..=profiles.map_or(0, toml::Table::len) {
+        match name {
+            "release" | "bench" => return Ok("release"),
+            "dev" | "test" | "debug" | "doc" => return Ok("debug"),
+            _ => {
+                name = profiles
+                    .and_then(|profiles| profiles.get(name))
+                    .and_then(|profile| profile.get("inherits"))
+                    .and_then(toml::Value::as_str)
+                    .with_context(|| {
+                        format!("missing profile.{name}.inherits in workspace manifest")
+                    })?;
+            }
+        }
+    }
+    bail!("cycle in profile inheritance at {name}")
+}
+
 /// Per-package resolved lints (workspace members only; deps are capped
 /// anyway and cargo never applies your lints to them).
-fn resolve_lints(meta: &Metadata) -> Result<Vec<LintFlags>> {
+fn resolve_lints(meta: &Metadata, ws_doc: &toml::Table) -> Result<Vec<LintFlags>> {
     let members: std::collections::HashSet<&str> =
         meta.workspace_members.iter().map(|s| s.as_str()).collect();
-    let ws_path = Path::new(&meta.workspace_root).join("Cargo.toml");
-    let ws_text = fs::read_to_string(&ws_path).unwrap_or_default();
-    let ws_doc: toml::Table =
-        toml::from_str(&ws_text).with_context(|| format!("parsing {}", ws_path.display()))?;
     let ws_entries = match ws_doc
         .get("workspace")
         .and_then(|w| w.get("lints"))
@@ -6985,8 +7012,9 @@ fn build_inner(
     let (toolchain_identity, report_toolchain) = toolchain.identity(&channel, zig_identity)?;
     recorder.update(|report| report.run.tool.toolchain = report_toolchain.clone());
     let cargo = cargo_bin.display().to_string();
-    // Lints are plan-time-resolved inputs (see resolve_lints).
-    let lints = resolve_lints(&meta)?;
+    let manifest = workspace_manifest(&meta)?;
+    let build_script_profile = build_script_profile(requested_profile, &manifest)?;
+    let lints = resolve_lints(&meta, &manifest)?;
     let mut clippy_driver = String::new();
     let mut clippy_id = String::new();
     let mut clippy_conf_dir = PathBuf::from(&meta.workspace_root);
@@ -7226,6 +7254,7 @@ fn build_inner(
         src_hash_nanos: std::sync::atomic::AtomicU64::new(0),
         file_names_memo,
         profile_name,
+        build_script_profile,
         toolchain,
         toolchain_identity,
         tools: tools_rt,
@@ -12991,7 +13020,7 @@ fn build_script_environment<'a>(
     };
     env.push(("TARGET".into(), platform.clone()));
     env.push(("HOST".into(), ctx.host.clone()));
-    env.push(("PROFILE".into(), unit.profile.env_name().into()));
+    env.push(("PROFILE".into(), ctx.build_script_profile.into()));
     env.push((
         "OPT_LEVEL".into(),
         if unit.profile.opt_level.is_empty() {
