@@ -3760,6 +3760,55 @@ fn scoped_environment_overrides_config_for_build_scripts_and_compiles() {
 }
 
 #[test]
+fn changing_an_executable_environment_input_reuses_the_library() {
+    let directory = TestDirectory::new("executable-env");
+    let workspace = directory.path.join("workspace");
+    let store = shared_store(&directory);
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"shared\"\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("corgi.toml"),
+        "[env.BUILD_STAMP]\ninherit = true\npackages = [\"app\"]\nexecutables-only = true\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("build.rs"),
+        r#"fn main() {
+    assert!(option_env!("BUILD_STAMP").is_none());
+    assert!(std::env::var_os("BUILD_STAMP").is_none());
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("src/lib.rs"),
+        r#"pub fn stamp() -> Option<&'static str> { option_env!("BUILD_STAMP") }"#,
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("src/main.rs"),
+        r#"fn main() { assert!(shared::stamp().is_none()); println!("{}", env!("BUILD_STAMP")); }"#,
+    )
+    .unwrap();
+    for stamp in ["first", "second"] {
+        let output = corgi_command()
+            .current_dir(&workspace)
+            .args(["run", "--bin", "app"])
+            .env("CORGI_STORE", &store)
+            .env("BUILD_STAMP", stamp)
+            .output()
+            .unwrap();
+        assert_success(&output, "run stamped executable");
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), stamp);
+    }
+    let report = report_for_workspace(&store, &workspace);
+    assert_unit_cache(&report, "app", "compile", "shared", "hit");
+}
+
+#[test]
 fn cargo_bin_name_follows_target_identity_including_test_harnesses() {
     let directory = TestDirectory::new("cargo-bin-name");
     fs::write(

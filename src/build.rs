@@ -636,8 +636,8 @@ pub struct Ctx {
     /// Pinned tools resolved for injection: env var, store path,
     /// identity hash, shim name/bin, and package scope (empty = all).
     tools: Vec<ToolRt>,
-    /// Plan-time probe results: (name, value, packages, profiles).
-    env_probes: Vec<(String, String, Vec<String>, Vec<String>)>,
+    /// Active probes and their frozen plan-time values.
+    env_probes: Vec<(EnvProbe, String)>,
     target: Option<String>,
     /// Build standard-library units from this toolchain's pinned rust-src.
     build_std: bool,
@@ -2226,15 +2226,10 @@ fn compute_action_plans(ctx: &Ctx, export_only: Option<&Path>) -> Result<Vec<Act
             // Plan-time env probes reach compiles too, not only build scripts,
             // so a declared [env] var is visible to env!() at compile time.
             let mut declared_environment = ctx.config_env.clone();
-            for (name, value, packages, profiles) in &ctx.env_probes {
-                if packages
-                    .iter()
-                    .any(|probe_package| probe_package == &package.name)
-                    && (profiles.is_empty()
-                        || profiles.iter().any(|profile| profile == &unit.profile.name))
-                {
-                    environment.push((name.clone(), value.clone()));
-                    declared_environment.push((name.clone(), value.clone()));
+            for (probe, value) in &ctx.env_probes {
+                if probe.applies_to(&package.name, unit) {
+                    environment.push((probe.name.clone(), value.clone()));
+                    declared_environment.push((probe.name.clone(), value.clone()));
                 }
             }
             let is_binary = unit.target.kind.iter().any(|kind| kind == "bin");
@@ -2622,11 +2617,22 @@ struct EnvProbe {
     command: Option<String>,
     #[serde(default)]
     inherit: bool,
-    /// Required: the packages whose build scripts receive the value.
+    /// Required: the packages whose units receive the value.
     packages: Vec<String>,
     /// Profile names this applies to; empty = all profiles.
     #[serde(default)]
     profiles: Vec<String>,
+    /// Restrict the input to binaries and test harnesses, excluding build scripts.
+    #[serde(default, rename = "executables-only")]
+    executables_only: bool,
+}
+
+impl EnvProbe {
+    fn applies_to(&self, package: &str, unit: &Unit) -> bool {
+        (!self.executables_only || matches!(unit.kind, Kind::Bin | Kind::Test))
+            && self.packages.iter().any(|name| name == package)
+            && (self.profiles.is_empty() || self.profiles.contains(&unit.profile.name))
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -7058,7 +7064,7 @@ fn build_inner(
         clippy_id = format!("{}|{conf_hash}", version.trim());
     }
     let mut tools_rt: Vec<ToolRt> = Vec::new();
-    let mut env_probes: Vec<(String, String, Vec<String>, Vec<String>)> = Vec::new();
+    let mut env_probes = Vec::new();
     for t in corgi_toml.tools.values() {
         if !t.serves_host(&host) {
             continue;
@@ -7129,13 +7135,10 @@ fn build_inner(
     // sandbox, frozen into keyed values. A probe only runs when some
     // scoped package builds under a scoped profile — dev builds never
     // execute (or key on) a release-only probe.
-    for probe in corgi_toml.env.values() {
-        let active = units.iter().any(|u| {
-            let pkg_name = &meta.packages[u.pkg].name;
-            probe.packages.iter().any(|p| p == pkg_name)
-                && (probe.profiles.is_empty()
-                    || probe.profiles.iter().any(|pr| pr == &u.profile.name))
-        });
+    for probe in corgi_toml.env.into_values() {
+        let active = units
+            .iter()
+            .any(|u| probe.applies_to(&meta.packages[u.pkg].name, u));
         if !active {
             continue;
         }
@@ -7182,12 +7185,7 @@ fn build_inner(
             );
             value
         };
-        env_probes.push((
-            probe.name.clone(),
-            val,
-            probe.packages.clone(),
-            probe.profiles.clone(),
-        ));
+        env_probes.push((probe, val));
     }
     {
         let building = match root_packages.as_ref() {
@@ -13196,12 +13194,10 @@ fn build_script_environment<'a>(
     for tool in &visible_tools {
         env.push((tool.env.clone(), tool.value.clone()));
     }
-    for (name, value, packages, profiles) in &ctx.env_probes {
-        if packages.iter().any(|package| package == &pkg.name)
-            && (profiles.is_empty() || profiles.iter().any(|profile| profile == &unit.profile.name))
-        {
-            env.push((name.clone(), value.clone()));
-            declared_environment.push((name.clone(), value.clone()));
+    for (probe, value) in &ctx.env_probes {
+        if probe.applies_to(&pkg.name, unit) {
+            env.push((probe.name.clone(), value.clone()));
+            declared_environment.push((probe.name.clone(), value.clone()));
         }
     }
     let platform_cfg = if unit.host {
