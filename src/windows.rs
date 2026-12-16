@@ -18,7 +18,7 @@ pub const SDK_VERSION: &str = "10.0.26100";
 pub const CRT_VERSION: &str = "14.44.17.14";
 pub const SDK_ARCHES: &str = "x86_64,aarch64";
 pub const CONFIG_FILE: &str = "windows-driver.json";
-pub const DRIVER_VERSION: &str = "corgi-windows-2";
+pub const DRIVER_VERSION: &str = "corgi-windows-3";
 
 pub const WRAPPERS: &[&str] = &[
     "clang-cl",
@@ -180,7 +180,7 @@ impl DriverConfig {
             "-fms-extensions".into(),
         ];
         for dir in self.include_directories() {
-            args.push("-isystem".into());
+            args.push("-idirafter".into());
             args.push(dir.into_os_string());
         }
         Ok(args)
@@ -365,8 +365,10 @@ fn plan(config: &DriverConfig, tool: &str, args: &[OsString]) -> Result<Invocati
             command.arg("-target").arg(&config.target);
             command.arg("-resource-dir").arg(&resource_dir);
             command.args(["-fms-compatibility", "-fms-extensions"]);
+            // Like clang-cl's -imsvc, search the SDK after Clang's intrinsic
+            // headers. MSVC's arm_neon.h defines unions, not Clang vectors.
             for dir in config.include_directories() {
-                command.arg("-isystem").arg(dir);
+                command.arg("-idirafter").arg(dir);
             }
             command.arg("-fdebug-compilation-dir=.");
             if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
@@ -429,7 +431,7 @@ mod tests {
             for dir in config.include_directories() {
                 assert!(args
                     .windows(2)
-                    .any(|pair| pair == ["-isystem".as_ref(), dir.as_os_str()]));
+                    .any(|pair| pair == [OsStr::new("-idirafter"), dir.as_os_str()]));
             }
         }
     }
