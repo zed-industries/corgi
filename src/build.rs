@@ -949,10 +949,6 @@ impl MacosRuntime {
         }
     }
 
-    fn environment(&self) -> Vec<(String, String)> {
-        self.environment_for(&self.directory)
-    }
-
     fn environment_for(&self, directory: &Path) -> Vec<(String, String)> {
         let mut environment = vec![
             (
@@ -12648,7 +12644,7 @@ fn compile(
                 "linker={}",
                 runtime.directory.join("rust-linker").display()
             ));
-            cmd.envs(runtime.environment());
+            cmd.envs(runtime.environment_for(&runtime.directory));
         } else {
             cmd.env(
                 "MACOSX_DEPLOYMENT_TARGET",
@@ -13098,8 +13094,8 @@ fn build_script_environment<'a>(
         ] {
             env.push((name.into(), host_directory.join(file).display().to_string()));
         }
-        env.extend(darwin.environment());
         let darwin_directory = darwin.env_directory(purpose);
+        env.extend(darwin.environment_for(darwin_directory));
         let target_environment = darwin.platform.replace('-', "_");
         for (variable, tool) in [
             ("CC", "cc"),
