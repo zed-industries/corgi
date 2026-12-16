@@ -921,7 +921,18 @@ impl Store {
 
     /// Copy a CAS blob out to a destination in the worktree.
     /// Skips the write when the destination already has identical content.
+    #[cfg(test)]
     pub fn export(&self, hash: &str, dest: &Path, executable: bool) -> Result<()> {
+        self.export_file(hash, dest, executable, None)
+    }
+
+    fn export_file(
+        &self,
+        hash: &str,
+        dest: &Path,
+        executable: bool,
+        staged: Option<&Path>,
+    ) -> Result<()> {
         // A stat hint (size/mtime/inode -> content hash) makes the unchanged
         // case free: re-reading a ~1 GiB binary to decide "already correct"
         // dominated warm zed builds (1.85s of a 2.0s no-op).
@@ -958,7 +969,8 @@ impl Store {
             .parent()
             .unwrap()
             .join(format!(".corgi-tmp-{}", std::process::id()));
-        fs::copy(self.cache_path(hash), &tmp)?;
+        let source = staged.map_or_else(|| self.cache_path(hash), Path::to_owned);
+        fs::copy(source, &tmp)?;
         if executable {
             use std::os::unix::fs::PermissionsExt;
             let mut perms = fs::metadata(&tmp)?.permissions();
@@ -979,13 +991,27 @@ impl Store {
         Ok(dest.with_file_name(debug_name))
     }
 
-    /// Export a binary and replace its owned split-debug directory.
+    #[cfg(test)]
     pub fn export_with_debug(
         &self,
         hash: &str,
         dest: &Path,
         executable: bool,
         objects: &[(&str, &str)],
+    ) -> Result<()> {
+        self.export_binary(hash, dest, executable, objects, None)
+    }
+
+    /// Export a binary and replace its owned split-debug directory. Uncached
+    /// builds keep the executable and its objects together in rustc's output
+    /// directory until this transaction completes.
+    pub fn export_binary(
+        &self,
+        hash: &str,
+        dest: &Path,
+        executable: bool,
+        objects: &[(&str, &str)],
+        staged: Option<&Path>,
     ) -> Result<()> {
         let parent = dest
             .parent()
@@ -1067,7 +1093,8 @@ impl Store {
         };
         let debug_exists = old_manifest.is_some();
 
-        let unchanged = !objects.is_empty()
+        let unchanged = staged.is_none()
+            && !objects.is_empty()
             && old_manifest.as_ref() == Some(&manifest)
             && debug_directory_is_complete(self, &debug_dir, &manifest)?;
         let mut owned_stage = None;
@@ -1076,7 +1103,10 @@ impl Store {
             owned_stage = Some(stage.clone());
             let stage_result = (|| -> Result<()> {
                 for (file_name, blob_hash) in &manifest.objects {
-                    let source = self.cache_path(blob_hash);
+                    let source = match staged {
+                        Some(path) => path.with_file_name(file_name),
+                        None => self.cache_path(blob_hash),
+                    };
                     let destination = stage.join(file_name);
                     // Both names share the CAS inode. Prevent an accidental
                     // in-place write through the exported name from corrupting it.
@@ -1110,7 +1140,7 @@ impl Store {
         }
 
         if unchanged {
-            self.export(hash, dest, executable)?;
+            self.export_file(hash, dest, executable, staged)?;
             self.remove_abandoned_debug_work_directories(parent, &manifest.destination)?;
             return Ok(());
         }
@@ -1164,7 +1194,7 @@ impl Store {
             return Err(error);
         }
 
-        match self.export(hash, dest, executable) {
+        match self.export_file(hash, dest, executable, staged) {
             Ok(()) => {}
             Err(error) => {
                 let mut error = error.context("export binary after installing debug directory");

@@ -1881,6 +1881,9 @@ enum CachePolicy {
     Use,
     Refresh,
     Bypass,
+    /// A terminal binary has no downstream consumers. Keep its validated
+    /// compiler outputs here only until the normal root export step.
+    ExportOnly(PathBuf),
 }
 
 impl CachePolicy {
@@ -1889,7 +1892,21 @@ impl CachePolicy {
     }
 
     fn writes(&self) -> bool {
-        !matches!(self, Self::Bypass)
+        matches!(self, Self::Use | Self::Refresh)
+    }
+
+    fn export_directory(&self) -> Option<&Path> {
+        match self {
+            Self::ExportOnly(path) => Some(path),
+            Self::Use | Self::Refresh | Self::Bypass => None,
+        }
+    }
+
+    fn output_path(&self, store: &Store, output: &OutputFile) -> PathBuf {
+        match self.export_directory() {
+            Some(directory) => directory.join(&output.name),
+            None => store.cache_path(&output.hash),
+        }
     }
 }
 
@@ -2086,7 +2103,7 @@ fn candidate_action(
 
 /// Verified read-set manifests let requested cache hits skip their build
 /// dependencies. Missing manifests leave the key unresolved until compilation.
-fn compute_action_plans(ctx: &Ctx) -> Result<Vec<ActionPlan>> {
+fn compute_action_plans(ctx: &Ctx, export_only: Option<&Path>) -> Result<Vec<ActionPlan>> {
     fn plan_action(ctx: &Ctx, index: usize, plans: &[OnceLock<ActionPlan>]) -> Result<ActionPlan> {
         let unit = &ctx.units[index];
         let package = &ctx.meta.packages[unit.pkg];
@@ -2517,9 +2534,22 @@ fn compute_action_plans(ctx: &Ctx) -> Result<Vec<ActionPlan>> {
     }
     plans
         .into_iter()
-        .map(|plan| {
-            plan.into_inner()
-                .context("action plan missing after planning")
+        .enumerate()
+        .map(|(index, plan)| {
+            let mut plan = plan
+                .into_inner()
+                .context("action plan missing after planning")?;
+            // CARGO_BIN_EXE dependencies must remain available to the harness.
+            if let Some(directory) = export_only {
+                let unit = &ctx.units[index];
+                if unit.is_root
+                    && matches!(unit.kind, Kind::Bin)
+                    && reverse_dependencies[index].is_empty()
+                {
+                    plan.cache_policy = CachePolicy::ExportOnly(directory.join(index.to_string()));
+                }
+            }
+            Ok(plan)
         })
         .collect()
 }
@@ -5552,6 +5582,7 @@ pub struct BuildOpts {
     pub no_incremental: bool,
     /// Skip exporting built binaries and libraries into target/.
     pub no_export: bool,
+    pub no_cache_binaries: bool,
     /// Reject dependency resolution that would update the project's lockfile.
     pub locked: bool,
     /// Report exported artifacts using Cargo's JSON message format.
@@ -6030,6 +6061,7 @@ fn build_inner(
         timings,
         no_incremental,
         no_export,
+        no_cache_binaries,
         locked,
         json,
         no_run,
@@ -7253,7 +7285,9 @@ fn build_inner(
         // a stale manifest from a previous run behind.
         remote_cache::write_publish_manifest(pending_path, &ctx.store, Vec::new())?;
     }
-    ctx.action_plans = compute_action_plans(&ctx)?;
+    let export_only = no_cache_binaries.then(|| ctx.store.tmp_path("export"));
+    let _exports = compiler_race::Staging(export_only.iter().cloned().collect());
+    ctx.action_plans = compute_action_plans(&ctx, export_only.as_deref())?;
     if ctx.remote.is_some() {
         ctx.remote_keys = remote_cache::compute_keys(&ctx)?;
     }
@@ -8402,14 +8436,22 @@ impl Ctx {
             bail!("export path does not match the binary's recorded debug-object directory");
         }
         let destination = self.target_dir.join(relative.strip_prefix("target")?);
-        self.store
-            .export_with_debug(&output.hash, &destination, true, &objects)?;
+        let directory = self.action_plans[index].cache_policy.export_directory();
+        let export = |file: &OutputFile, path: &Path, executable, debug: &[(&str, &str)]| {
+            self.store.export_binary(
+                &file.hash,
+                path,
+                executable,
+                debug,
+                directory.map(|dir| dir.join(&file.name)).as_deref(),
+            )
+        };
+        export(output, &destination, true, &objects)?;
         if output.name.ends_with(".exe") {
             if let Some(pdb) = res.outputs.iter().find(|o| o.name.ends_with(".pdb")) {
                 let pdb_name = format!("{}.pdb", self.units[index].target.name.replace('-', "_"));
                 let pdb_destination = destination.with_file_name(pdb_name);
-                self.store
-                    .export_with_debug(&pdb.hash, &pdb_destination, false, &[])?;
+                export(pdb, &pdb_destination, false, &[])?;
             }
         }
         Ok(destination)
@@ -10896,9 +10938,13 @@ fn schedule(
                     .map(|output| crate::report::Output {
                         name: output.name.clone(),
                         hash: output.hash.clone(),
-                        bytes: fs::metadata(ctx.store.cache_path(&output.hash))
-                            .map(|metadata| metadata.len())
-                            .unwrap_or(0),
+                        bytes: fs::metadata(
+                            ctx.action_plans[index]
+                                .cache_policy
+                                .output_path(&ctx.store, output),
+                        )
+                        .map(|metadata| metadata.len())
+                        .unwrap_or(0),
                     })
                     .collect();
             }
@@ -12830,10 +12876,15 @@ fn compile(
         // path into an output (env!, proc-macro env reads, cwd
         // resolution) is caught here, on the bytes, before the action is
         // recorded.
-        let (hash, leaked) = ctx
-            .store
-            .insert_file_scan(&p, ctx.workspace_root.as_bytes())
-            .with_context(|| format!("ingesting compiler output {}", p.display()))?;
+        // Retain the location check and digests for reports and debug-object
+        // ownership even when the files never enter the shared store.
+        let (hash, leaked) = if plan.cache_policy.export_directory().is_some() {
+            crate::store::sha256_file_scan(&p, ctx.workspace_root.as_bytes())
+        } else {
+            ctx.store
+                .insert_file_scan(&p, ctx.workspace_root.as_bytes())
+        }
+        .with_context(|| format!("ingesting compiler output {}", p.display()))?;
         if leaked {
             bail!(
                 "output {name} embeds the workspace path ({}); artifacts must be \
@@ -12843,8 +12894,14 @@ location-free — resolve paths at runtime instead of baking them in at build ti
         }
         outputs.push(OutputFile { name, hash, exe });
     }
+    if let Some(directory) = plan.cache_policy.export_directory() {
+        fs::create_dir_all(directory.parent().context("missing export parent")?)?;
+        fs::rename(&outdir, directory).context("staging uncached binary for export")?;
+    }
     phases.ingest_ns = t_ingest.elapsed().as_nanos() as u64;
-    fs::remove_dir_all(&stage_root).context("removing compiler staging directory")?;
+    if outdir != stage_root || plan.cache_policy.export_directory().is_none() {
+        fs::remove_dir_all(&stage_root).context("removing compiler staging directory")?;
+    }
     // Cleanup must finish before another compiler can reuse the shared incremental scratch.
     drop(_staging);
     // rustc is done with the session state, so another action of this unit
@@ -12885,6 +12942,9 @@ location-free — resolve paths at runtime instead of baking them in at build ti
         race.commit_local()?;
     }
     record_resolved_action(ctx, uidx, &action)?;
+    if plan.cache_policy.export_directory().is_some() {
+        return finish_compile(plan, action, false, res, phases);
+    }
     let mut manifest_spec = action.spec.clone();
     if let Some(read_set) = manifest_spec.local_read_set_mut() {
         let files = std::mem::take(read_set);

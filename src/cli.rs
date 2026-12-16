@@ -242,6 +242,10 @@ pub struct BuildArgs {
     #[arg(long)]
     pub no_export: bool,
 
+    /// Export standalone binaries without caching them; keep caching their dependencies.
+    #[arg(long, conflicts_with = "no_export")]
+    pub no_cache_binaries: bool,
+
     /// Emit Cargo-compatible JSON for exported artifacts (build only)
     #[arg(long, value_enum, default_value = "human")]
     pub message_format: MessageFormat,

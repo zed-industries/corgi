@@ -1064,6 +1064,49 @@ fn build_tests_json_reports_exported_harness() {
 }
 
 #[test]
+fn uncached_binaries_export_without_retaining_the_link() {
+    let directory = TestDirectory::new("uncached-binaries");
+    let workspace = directory.path.join("workspace");
+    let store = directory.path.join("store");
+    write_read_set_workspace(&workspace);
+
+    let build = || {
+        let output = invoke_corgi_with_store(
+            &workspace,
+            "build",
+            ["-p", "app", "--bins", "--no-cache-binaries"],
+            &store,
+        );
+        assert_success(&output, "build an uncached binary");
+    };
+    build();
+    build();
+    let report = report_for_workspace(&store, &workspace);
+    assert_unit_cache(&report, "app", "compile", "app", "hit");
+    let binary = report["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|unit| unit["target"]["name"] == "app-bin")
+        .unwrap();
+    assert!(binary["timings"]["compiler_ns"].as_u64().unwrap() > 0);
+    for output in binary["outputs"].as_array().unwrap() {
+        let hash = output["hash"].as_str().unwrap();
+        assert!(!store.join("cache").join(&hash[..2]).join(hash).exists());
+    }
+    let path = workspace
+        .join("target/debug")
+        .join(executable_name("app-bin"));
+    let output = Command::new(&path).output().unwrap();
+    assert_success(&output, "run the uncached binary");
+    assert_eq!(output.stdout, b"1\n");
+    #[cfg(target_os = "macos")]
+    assert!(debug_map_objects(&path, &workspace)
+        .iter()
+        .all(|path| path.is_file()));
+}
+
+#[test]
 fn build_no_export_caches_without_copying_binary_to_target() {
     let directory = TestDirectory::new("no-export");
     fs::create_dir_all(directory.path.join("src")).unwrap();
