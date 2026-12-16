@@ -108,49 +108,111 @@ impl Drop for Staging {
     }
 }
 
-/// Own the global permits; rustc can lose only tokens in its private jobserver.
-///
-/// Killing a child using the global jobserver directly would strand its codegen
-/// tokens. Escrow currently spare capacity until this compiler has been reaped.
+/// A helper owns any blocking read: `available` is only a hint, and another
+/// compiler (or the child itself) can take the token before we do.
+struct TokenRequest {
+    helper: jobserver::HelperThread,
+    receiver: std::sync::mpsc::Receiver<std::io::Result<jobserver::Acquired>>,
+    pending: bool,
+}
+
+impl TokenRequest {
+    fn new(server: &jobserver::Client) -> Result<Self> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let helper = server.clone().into_helper_thread(move |permit| {
+            let _ = sender.send(permit);
+        })?;
+        Ok(Self {
+            helper,
+            receiver,
+            pending: false,
+        })
+    }
+
+    fn request(&mut self) {
+        if !self.pending {
+            self.helper.request_token();
+            self.pending = true;
+        }
+    }
+
+    fn take(&mut self, timeout: Duration) -> Result<Option<jobserver::Acquired>> {
+        if !self.pending {
+            return Ok(None);
+        }
+        match self.receiver.recv_timeout(timeout) {
+            Ok(permit) => {
+                self.pending = false;
+                Ok(Some(permit?))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(error) => Err(error).context("acquiring compiler capacity"),
+        }
+    }
+}
+
+/// A killed compiler can't return jobserver tokens. Back every extra token
+/// in its private pipe with a global permit owned here until the child is
+/// reaped or we successfully take the token back out of the pipe.
+struct CodegenLoans {
+    private: jobserver::Client,
+    permits: Vec<jobserver::Acquired>,
+    reclaim: TokenRequest,
+}
+
+impl CodegenLoans {
+    fn new() -> Result<Self> {
+        let private = jobserver::Client::new(0)?;
+        Ok(Self {
+            reclaim: TokenRequest::new(&private)?,
+            private,
+            permits: Vec::new(),
+        })
+    }
+
+    fn rebalance(&mut self, global: &jobserver::Client, borrow: &mut TokenRequest) -> Result<()> {
+        if let Some(token) = self.reclaim.take(Duration::ZERO)? {
+            token.drop_without_releasing();
+            self.permits
+                .pop()
+                .context("unbacked private jobserver token")?;
+        }
+        // Offer one spare at a time. A busy compiler can consume it and ask
+        // for more, but a single-threaded compile cannot drain the jobserver.
+        let idle = self.private.available()?;
+        let spare = global.available()?;
+        if let Some(permit) = borrow.take(Duration::ZERO)? {
+            if idle == 0 {
+                self.private.release_raw()?;
+                self.permits.push(permit);
+                return Ok(());
+            }
+        }
+        if idle == 0 && spare > 0 {
+            borrow.request();
+        } else if !self.permits.is_empty() && (idle > 1 || (idle == 1 && spare == 0)) {
+            self.reclaim.request();
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn run(
     command: &mut Command,
     jobserver: &jobserver::Client,
     mut check_cancelled: impl FnMut() -> Result<()>,
     stderr_path: &Path,
 ) -> Result<(bool, String)> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let helper = jobserver.clone().into_helper_thread(move |permit| {
-        let _ = sender.send(permit);
-    })?;
-    let mut permits = Vec::new();
-    helper.request_token();
-    loop {
+    let mut borrow = TokenRequest::new(jobserver)?;
+    borrow.request();
+    let _implicit = loop {
         check_cancelled()?;
-        match receiver.recv_timeout(Duration::from_millis(10)) {
-            Ok(permit) => {
-                permits.push(permit?);
-                break;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(error) => return Err(error).context("acquiring compiler capacity"),
+        if let Some(permit) = borrow.take(Duration::from_millis(10))? {
+            break permit;
         }
-    }
-    while jobserver.available()? > 0 {
-        helper.request_token();
-        match receiver.recv_timeout(Duration::from_millis(1)) {
-            Ok(permit) => permits.push(permit?),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
-            Err(error) => return Err(error).context("acquiring spare compiler capacity"),
-        }
-    }
-    // Dropping the helper interrupts a pending acquire. Keep any permit that
-    // arrived during shutdown; none may be stranded in the callback channel.
-    drop(helper);
-    for permit in receiver.try_iter() {
-        permits.push(permit?);
-    }
-    let private = jobserver::Client::new(permits.len() - 1)?;
-    private.configure(command);
+    };
+    let mut loans = CodegenLoans::new()?;
+    loans.private.configure(command);
     check_cancelled()?;
     // File-backed stderr avoids a pipe reader keeping cancellation blocked.
     command.stderr(fs::File::create(stderr_path)?);
@@ -165,6 +227,7 @@ pub(super) fn run(
         if let Some(status) = child.try_wait()? {
             return Ok(status.success());
         }
+        loans.rebalance(jobserver, &mut borrow)?;
         std::thread::sleep(Duration::from_millis(10));
     })();
     if result.is_err() {
@@ -212,6 +275,61 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn running_compiler_can_borrow_and_return_later_capacity() {
+        let directory = std::env::temp_dir().join(format!("corgi-loans-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let _cleanup = Staging(vec![directory.clone()]);
+        let global = jobserver::Client::new(2).unwrap();
+        let mut other_job = Some(global.acquire().unwrap());
+        let mut waiting_job = TokenRequest::new(&global).unwrap();
+        let mut next_job = None;
+        let mut command = Command::new("python3");
+        command
+            .arg("-c")
+            .arg(
+                r#"
+import os, re, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+r, w = map(int, re.search(r"--jobserver-auth=(\d+),(\d+)", os.environ["CARGO_MAKEFLAGS"]).groups())
+(root / "started").touch()
+token = os.read(r, 1)
+assert token
+os.write(w, token)
+(root / "returned").touch()
+while not (root / "finish").exists():
+    time.sleep(0.01)
+"#,
+            )
+            .arg(&directory);
+        let start = Instant::now();
+        let (success, stderr) = run(
+            &mut command,
+            &global,
+            || {
+                anyhow::ensure!(start.elapsed() < Duration::from_secs(5), "token stalled");
+                if directory.join("started").exists() {
+                    other_job.take();
+                }
+                if next_job.is_none() && directory.join("returned").exists() {
+                    waiting_job.request();
+                    next_job = waiting_job.take(Duration::ZERO)?;
+                    if next_job.is_some() {
+                        fs::write(directory.join("finish"), "")?;
+                    }
+                }
+                Ok(())
+            },
+            &directory.join("stderr"),
+        )
+        .unwrap();
+        assert!(success, "{stderr}");
+        assert_eq!(global.available().unwrap(), 1);
+        drop(next_job);
+        assert_eq!(global.available().unwrap(), 2);
+    }
+
+    #[test]
     fn cancellation_reaps_process_group_and_restores_borrowed_tokens() {
         let directory = std::env::temp_dir().join(format!("corgi-race-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
@@ -226,7 +344,8 @@ mod tests {
 import os, re, subprocess, sys, time
 read_fd = int(re.search(r"--jobserver-auth=(\d+),", os.environ["CARGO_MAKEFLAGS"])[1])
 # Deliberately strand rustc's extra codegen tokens when killed.
-assert len(os.read(read_fd, 2)) == 2
+for _ in range(2):
+    assert len(os.read(read_fd, 1)) == 1
 child = subprocess.Popen(["sleep", "60"])
 open(sys.argv[1], "w").write(str(child.pid))
 time.sleep(60)
