@@ -16,7 +16,7 @@ pub const SDK_URL: &str =
 pub const SDK_SHA256: &str = "9df0293776fdc8a2060281faef929bf2fe1874c1f9368993e7a4ef87b1207f98";
 pub const SDK_ARCHIVE_ROOT: &str = "MacOSX15.0.sdk";
 pub const CONFIG_FILE: &str = "macos-driver.json";
-pub const DRIVER_VERSION: &str = "corgi-macos-1";
+pub const DRIVER_VERSION: &str = "corgi-macos-2";
 pub const DEFAULT_DEPLOYMENT_TARGET: &str = "13.0";
 pub const WRAPPERS: &[&str] = &[
     "cc",
@@ -276,9 +276,11 @@ fn plan(
             if matches!(tool, "c++" | "clang++") {
                 command.arg("--driver-mode=g++");
             }
-            command
-                .args(normalize_args(args)?)
-                .args(config.clang_args()?);
+            let mut args = normalize_args(args)?;
+            if tool == "rust-linker" {
+                stage_debug_archives(&mut args)?;
+            }
+            command.args(args).args(config.clang_args()?);
             // These arguments only matter when Clang links. Scope the
             // unused-argument suppression around all of them so a compile-only
             // invocation (often hidden in a response file) does not warn -- and
@@ -350,6 +352,42 @@ fn plan(
         .env_remove("CPLUS_INCLUDE_PATH")
         .env_remove("LIBRARY_PATH");
     Ok(Invocation::Command(command))
+}
+
+/// LTO leaves only native members in temporary copies of dependency rlibs.
+/// Link those copies from beside the loose objects so LLD records their final
+/// relative debug paths before rustc removes its temporary directory.
+fn stage_debug_archives(args: &mut [OsString]) -> Result<()> {
+    let Some(output) = args.windows(2).find(|pair| pair[0] == "-o") else {
+        return Ok(());
+    };
+    let directory = PathBuf::from(&output[1]);
+    let directory = directory
+        .parent()
+        .context("missing linker output directory")?;
+    for arg in args {
+        let path = Path::new(arg);
+        if path.extension().is_none_or(|ext| ext != "rlib") {
+            continue;
+        }
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        if parent.parent() != Some(directory)
+            || !parent
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"rustc"))
+        {
+            continue;
+        }
+        let archive = directory
+            .join(path.file_name().unwrap())
+            .with_extension("debug.a");
+        std::fs::hard_link(path, &archive)
+            .with_context(|| format!("preserving native debug archive {}", path.display()))?;
+        *arg = archive.into_os_string();
+    }
+    Ok(())
 }
 
 /// Removes ambient target selection before appending our authoritative flags.

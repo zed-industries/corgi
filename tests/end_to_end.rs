@@ -4521,6 +4521,89 @@ fn extra_input_globs_must_match_something() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn darwin_lto_exports_native_archive_members_for_dsymutil() {
+    let directory = TestDirectory::new("native-debug");
+    let workspace = directory.path.join("workspace");
+    let store = shared_store(&directory);
+    let name = &directory.package_name;
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir_all(workspace.join("leaf/src")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [dependencies]\nleaf = {{ path = \"leaf\" }}\n\
+             [profile.release]\nlto = \"thin\"\ndebug = 1\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("src/main.rs"),
+        "fn main() { assert_eq!(leaf::answer(), 42); }",
+    )
+    .unwrap();
+    // A build script on the root would link libanswer.a directly from OUT_DIR
+    // instead of bundling its native object in a dependency's rlib.
+    fs::write(
+        workspace.join("leaf/Cargo.toml"),
+        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("leaf/src/lib.rs"),
+        "unsafe extern \"C\" { fn native_answer() -> i32; }\n\
+         pub fn answer() -> i32 { unsafe { native_answer() } }",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("leaf/build.rs"),
+        r#"use std::{env, fs, path::PathBuf, process::Command};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("answer.c"), "int native_answer(void) { return 42; }").unwrap();
+    assert!(Command::new(env::var_os("CC").unwrap()).current_dir(&out)
+        .args(["-g", "-c", "answer.c", "-o", "answer.o"]).status().unwrap().success());
+    assert!(Command::new(env::var_os("AR").unwrap()).current_dir(&out)
+        .args(["crs", "libanswer.a", "answer.o"]).status().unwrap().success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=answer");
+}"#,
+    )
+    .unwrap();
+
+    let binary = workspace.join("target/release").join(name);
+    for mode in ["build", "restore", "uncached"] {
+        let mut build = corgi_store_command(&workspace, "build", ["--release"], &store);
+        if mode == "uncached" {
+            build.arg("--no-cache-binaries");
+        }
+        assert_success(&build.output().unwrap(), "ThinLTO build");
+        let symbols = workspace.join("target/probe.dSYM");
+        let link = Command::new("dsymutil")
+            .current_dir(&workspace)
+            .arg(&binary)
+            .arg("-o")
+            .arg(&symbols)
+            .output()
+            .unwrap();
+        assert_success(&link, "link debug symbols");
+        let dump = Command::new("dwarfdump")
+            .arg("--debug-line")
+            .arg(symbols)
+            .output()
+            .unwrap();
+        assert_success(&dump, "read linked line tables");
+        assert!(
+            String::from_utf8_lossy(&dump.stdout).contains("answer.c"),
+            "{mode}: native line table missing: {}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        fs::remove_dir_all(workspace.join("target")).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn debug_objects_are_exported_beside_the_binary_and_restored_from_cache() {
     let directory = TestDirectory::new("debug-objects");
     let store = directory.path.join("store, with spaces");

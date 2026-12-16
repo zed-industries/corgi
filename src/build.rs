@@ -291,11 +291,10 @@ fn unit_links(unit: &Unit) -> bool {
     }
 }
 
-/// An object file the compiler kept for the debug info it carries. Nothing
-/// links against these: only the image that already linked them names them,
-/// by path, in its debug map.
+/// Loose objects and native archives named by the linked image's debug map.
+/// These belong to that image, not to the dependency pool.
 fn is_debug_object(name: &str) -> bool {
-    name.ends_with(".o")
+    name.ends_with(".o") || name.ends_with(".debug.a")
 }
 
 /// Under `check`, units outside every execution closure (build scripts,
