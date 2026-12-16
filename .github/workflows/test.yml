@@ -129,3 +129,22 @@ jobs:
         run: ./target/debug/corgi test --bin corgi
       - name: Self-host and compile C in the sandbox on Namespace
         run: bash ci/linux-smoke.sh
+
+      # The cross-build trial needs a release binary with the same verified
+      # LLVM archives as a published Linux build. Never update a release tag.
+      - name: Build the Linux cross-build candidate
+        if: github.ref == 'refs/heads/nathan/release-cross-performance'
+        env:
+          CORGI_LLVM_TOOLS_SHA256: 8a3dc2153d117a89cd5e48f3ad5a7f54a5b59bbb6c1dade2598caca6dcc786cd
+          CORGI_LLVM_TOOLS_SHA256_LINUX_X64: 1b3d6b7a9e24204de6ede09dfd7a3f2e959a87aaee5a3b231858c432f8407b49
+        run: |
+          "$BOOTSTRAP_CORGI" build --release --locked --bin corgi
+          target/release/corgi --version
+          sha256sum target/release/corgi
+      - uses: actions/upload-artifact@v6
+        if: github.ref == 'refs/heads/nathan/release-cross-performance'
+        with:
+          name: corgi-linux-x64-${{ github.sha }}
+          path: target/release/corgi
+          if-no-files-found: error
+          retention-days: 30
