@@ -1523,22 +1523,22 @@ fn build_scripts_use_the_inherited_profile_root() {
         }"#,
     )
     .unwrap();
-    // Force a fresh root action so a shared store cannot skip the script probe.
-    fs::write(
-        workspace.join("src/main.rs"),
-        format!(
-            "// {:?}\nfn main() {{ print!(\"{{}}\", env!(\"ROOT_PROFILE\")); }}",
-            directory.path
-        ),
-    )
-    .unwrap();
-
     let mut release_environment = None;
     for (profile, expected) in [
         ("release", "release"),
         ("ship", "release"),
         ("optimized", "debug"),
     ] {
+        // A cached binary skips its dependencies entirely. Change only the
+        // binary source so each build actually probes the build-script cache.
+        fs::write(
+            workspace.join("src/main.rs"),
+            format!(
+                "// {:?} {profile}\nfn main() {{ print!(\"{{}}\", env!(\"ROOT_PROFILE\")); }}",
+                directory.path
+            ),
+        )
+        .unwrap();
         let output = invoke_corgi_with_store(&workspace, "build", ["--profile", profile], &store);
         assert_success(&output, profile);
         let path = workspace
