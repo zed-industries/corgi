@@ -1552,9 +1552,11 @@ mod extra_input_tests {
 // DWARF resolves relative paths (including inlined code from other crates)
 // against the consuming compilation unit's directory. Give workspace crates
 // a common "." after remapping, and key their workspace-relative source paths.
-// External packages must not depend on the location of the invoking workspace.
-fn compile_directory<'a>(workspace: &'a Path, package: &'a Path) -> &'a Path {
-    if package.starts_with(workspace) {
+// Clippy tracks Cargo.toml relative to its working directory, so lint actions
+// need the package root. External packages must also remain workspace-independent.
+fn compile_directory<'a>(ctx: &'a Ctx, uidx: usize, package: &'a Path) -> &'a Path {
+    let workspace = Path::new(&ctx.workspace_root);
+    if package.starts_with(workspace) && !unit_runs_clippy(ctx, uidx) {
         workspace
     } else {
         package
@@ -1567,7 +1569,7 @@ fn compile_identity(ctx: &Ctx, uidx: usize) -> (String, String, String) {
     let crate_name = target.name.replace('-', "_");
     let crate_type = unit_crate_type(unit);
     let package_root = ctx.meta.packages[unit.pkg].root();
-    let compile_dir = compile_directory(Path::new(&ctx.workspace_root), &package_root);
+    let compile_dir = compile_directory(ctx, uidx, &package_root);
     let source = Path::new(&target.src_path)
         .strip_prefix(compile_dir)
         .map(|path| path.to_string_lossy().into_owned())
@@ -12345,7 +12347,7 @@ fn compile(
     let crate_name = &spec.crate_name;
     let crate_type = spec.crate_type.as_str();
     let clippy_action = spec.clippy.is_some();
-    let compile_dir = compile_directory(Path::new(&ctx.workspace_root), &pkg_root);
+    let compile_dir = compile_directory(ctx, uidx, &pkg_root);
     let src_rel = &spec.source;
 
     let self_checked = is_checked(ctx, uidx);
