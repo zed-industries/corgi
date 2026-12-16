@@ -40,6 +40,8 @@ jobs:
     runs-on:
       - namespace-profile-mac-ex;overrides.cache-tag=corgi-macos
     timeout-minutes: 45
+    env:
+      CORGI_STORE: /Volumes/cache/corgi
     steps:
       - uses: namespacelabs/nscloud-checkout-action@445c25d7009680597d73eb03c4e1cd5be522ed73 # v9.0.0
       - uses: actions/setup-python@v6
@@ -56,15 +58,19 @@ jobs:
           CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
         run: python3 ci/configure-cache-credentials.py
       - name: Build Corgi
-        env:
-          CORGI_STORE: /Volumes/cache/corgi
         run: |
           "$BOOTSTRAP_CORGI" build --locked --bin corgi
+      - name: Prepare the shared fixture toolchain
+        # Use an unpinned workspace outside the checkout, just like the tests.
+        # Otherwise concurrent cold builds all unpack the same tools.
+        run: |
+          fixture=$(mktemp -d "$RUNNER_TEMP/fixture.XXXXXX")
+          cp -R tests/fixtures/cfg-checking "$fixture/workspace"
+          export CORGI_STORE="$fixture/store"
+          CORGI_CURL="$PWD/tests/support/cached-curl.py" ./target/debug/corgi fetch -C "$fixture/workspace"
+          echo "CORGI_TEST_SHARED_STORE=$CORGI_STORE" >> "$GITHUB_ENV"
       - name: Run end-to-end tests
-        env:
-          CORGI_STORE: ${{ runner.temp }}/corgi-integration
-          CORGI_TEST_SHARED_STORE: ${{ runner.temp }}/corgi-integration
-        run: ./target/debug/corgi test --test end_to_end
+        run: ./target/debug/corgi test --test end_to_end --force
 
   linux-integration:
     runs-on: namespace-profile-linux-ex;overrides.cache-tag=corgi-linux-integration
