@@ -6,20 +6,17 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
-  # Builds the Linux release assets. The macOS job attaches them to the draft
-  # release, so the release, crates.io, and publication steps run once. Each
-  # target builds on a native runner, which also verifies its libclang loads.
+  # Each target builds on a native runner, which also verifies its libclang loads.
   build-linux:
     name: Build ${{ matrix.target }} release asset
     strategy:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-24.04
+            runner: namespace-profile-linux-ex;overrides.cache-tag=corgi-linux-release
             llvm_platform: linux-x64
             llvm_sha256_variable: CORGI_LLVM_TOOLS_SHA256_LINUX_X64
           - target: aarch64-unknown-linux-gnu
@@ -43,13 +40,19 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Prepare Linux sandbox environment
+      - name: Prepare GitHub-hosted Linux sandbox environment
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y zstd
           # Ubuntu 24.04's AppArmor policy blocks unprivileged user namespaces.
           # This runner is ephemeral; Corgi's Linux sandbox requires user namespaces.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Check release build prerequisites
+        run: |
+          command -v zstd
+          unshare -Ur true
 
       # Corgi provisions these llvm-tools (libclang plus the libstdc++ it
       # links) when a Linux build uses bindgen. The script is idempotent and
@@ -129,9 +132,10 @@ jobs:
             dist/corgi-${{ matrix.target }}.tar.gz.sha256
           if-no-files-found: error
 
-  publish:
-    name: Publish Corgi
-    needs: build-linux
+  build-macos:
+    name: Build aarch64-apple-darwin release asset
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     runs-on:
       - namespace-profile-mac-ex;overrides.cache-tag=corgi-macos
     timeout-minutes: 45
@@ -198,6 +202,7 @@ jobs:
 
       - name: Run tests and populate the cache
         env:
+          CORGI_TEST_SHARED_STORE: ${{ runner.temp }}/corgi-integration
           CORGI_R2_WRITE_URL: https://9a5426ad4c05881db7cff829de5f13e4.r2.cloudflarestorage.com/corgi-build-cache
           CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_ACCESS_KEY_ID }}
           CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
@@ -234,19 +239,40 @@ jobs:
           tar -xzf "dist/${asset}" -C dist/verify
           test "$(dist/verify/corgi --version)" = "corgi ${VERSION}"
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corgi-aarch64-apple-darwin
+          path: |
+            dist/corgi-aarch64-apple-darwin.tar.gz
+            dist/corgi-aarch64-apple-darwin.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish Corgi
+    needs: [build-linux, build-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build-macos.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          pattern: corgi-*-unknown-linux-gnu
+          pattern: corgi-*
           path: dist
           merge-multiple: true
 
       - name: Recreate draft GitHub release from the tagged commit
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           tag="v${VERSION}"
+          test "$GITHUB_REF_NAME" = "$tag"
+          (cd dist && sha256sum --check *.tar.gz.sha256)
           if existing="$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
             if [ "$existing" != true ]; then
               echo "Refusing to replace the published release $tag" >&2
@@ -272,5 +298,4 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
         run: gh release edit "v${VERSION}" --draft=false

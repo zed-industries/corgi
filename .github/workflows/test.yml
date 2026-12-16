@@ -67,18 +67,21 @@ jobs:
         run: ./target/debug/corgi test --test end_to_end
 
   linux-integration:
-    runs-on: ubuntu-24.04
+    runs-on: namespace-profile-linux-ex;overrides.cache-tag=corgi-linux-integration
     timeout-minutes: 60
+    env:
+      CORGI_STORE: /cache/corgi
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: "3.x"
+      - name: Cache the Nix dev shell and Cargo bootstrap
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
+        with:
+          cache: rust
+          path: /nix
       - uses: cachix/install-nix-action@v31
-      - name: Allow unprivileged user namespaces
-        # Ubuntu 24.04's AppArmor policy blocks unprivileged user namespaces.
-        # This runner is ephemeral; Corgi's Linux sandbox requires user namespaces.
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Build Corgi
         # Linux end-to-end tests use the dev shell's supplied Rust and Clang.
         run: nix develop --command cargo build --locked
@@ -90,11 +93,10 @@ jobs:
       - name: Run end-to-end tests
         # Linux does not support a store shared between tests yet, so each
         # test uses its own.
-        run: nix develop --command ./target/debug/corgi test --test end_to_end
+        run: nix develop --command ./target/debug/corgi test --test end_to_end --force
 
   linux-smoke:
-    runs-on:
-      - namespace-profile-delta-small;overrides.cache-tag=corgi-linux
+    runs-on: namespace-profile-linux-ex;overrides.cache-tag=corgi-linux
     timeout-minutes: 20
     env:
       CORGI_STORE: /cache/corgi
