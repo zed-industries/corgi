@@ -5830,6 +5830,12 @@ fn isolated_cargo_command(
     for path in cargo_config_paths {
         command.arg("--config").arg(path);
     }
+    // Cargo keeps shallow checkouts in separate directories. Fetch and every
+    // offline planner must agree, including when the subcommand has its own
+    // -Z flags (which can replace global -Z flags). Never pass this to rustc.
+    command
+        .env("RUSTC_BOOTSTRAP", "1")
+        .args(["--config", "unstable.git=\"shallow-deps\""]);
     command
 }
 
@@ -6471,7 +6477,7 @@ fn build_inner(
     planning_environment.insert("CARGO_HOME".into(), OsString::from(&cargo_home));
     let plan_ptr = sha256_hex(
         format!(
-            "plan-ptr-v2\0{TOOL_VERSION}\0{plan_kind}\0{target_set}\0{channel}\0{rustc_version}\0{host_guess}\0{}\0{requested_profile}\0{}\0{}\0{}\0{planning_environment:?}",
+            "plan-ptr-v3\0{TOOL_VERSION}\0{plan_kind}\0{target_set}\0{channel}\0{rustc_version}\0{host_guess}\0{}\0{requested_profile}\0{}\0{}\0{}\0{planning_environment:?}",
             target.as_deref().unwrap_or(""),
             sha256_hex(&fs::read(&manifest)?),
             roots_id,
@@ -6544,17 +6550,13 @@ fn build_inner(
             if all_features || !selected_features.is_empty() {
                 meta_cmd.arg("--all-features");
             }
-            if build_std {
-                meta_cmd.env("RUSTC_BOOTSTRAP", "1");
-            }
             let mut meta_json = capture_with_live_stderr(&mut meta_cmd, "cargo metadata")?;
             if let Some(standard_library_manifest) = &standard_library_manifest {
                 let mut standard_library_metadata = cargo_command();
                 standard_library_metadata
                     .args(["metadata", "--format-version", "1", "--locked"])
                     .arg("--manifest-path")
-                    .arg(standard_library_manifest)
-                    .env("RUSTC_BOOTSTRAP", "1");
+                    .arg(standard_library_manifest);
                 let standard_library_json = capture_with_live_stderr(
                     &mut standard_library_metadata,
                     "cargo metadata for build-std",
@@ -6568,7 +6570,6 @@ fn build_inner(
             // requested features/defaults, but never the resolution universe.
             let ws_manifest = Path::new(&meta.workspace_root).join("Cargo.toml");
             let mut ug_cmd = cargo_command();
-            ug_cmd.env("RUSTC_BOOTSTRAP", "1"); // planning only: unlock --unit-graph on stable
             let unit_graph_command = match mode {
                 Mode::Test => "test",
                 Mode::Bench => "bench",
@@ -8080,7 +8081,6 @@ fn fetch_dependencies(
     standard_library_manifest: Option<&Path>,
     locked: bool,
 ) -> Result<()> {
-    let build_std = standard_library_manifest.is_some();
     let environment = std::env::vars_os().collect();
     let cargo_command = || {
         let mut command = isolated_cargo_command(
@@ -8098,9 +8098,6 @@ fn fetch_dependencies(
     fetch_locked
         .args(["fetch", "--locked", "--manifest-path"])
         .arg(manifest);
-    if build_std {
-        fetch_locked.env("RUSTC_BOOTSTRAP", "1");
-    }
     if let Err(error) = capture_with_live_stderr(&mut fetch_locked, "cargo fetch --locked") {
         if locked {
             return Err(error);
@@ -8108,9 +8105,6 @@ fn fetch_dependencies(
         status!("Updating", "Cargo.lock");
         let mut fetch = cargo_command();
         fetch.args(["fetch", "--manifest-path"]).arg(manifest);
-        if build_std {
-            fetch.env("RUSTC_BOOTSTRAP", "1");
-        }
         capture_with_live_stderr(&mut fetch, "cargo fetch")?;
     }
     if let Some(standard_library_manifest) = standard_library_manifest {
@@ -8119,8 +8113,7 @@ fn fetch_dependencies(
         let mut standard_library = cargo_command();
         standard_library
             .args(["fetch", "--locked", "--manifest-path"])
-            .arg(standard_library_manifest)
-            .env("RUSTC_BOOTSTRAP", "1");
+            .arg(standard_library_manifest);
         capture_with_live_stderr(&mut standard_library, "cargo fetch for build-std")?;
     }
     Ok(())
@@ -8762,6 +8755,13 @@ impl Ctx {
             .store
             .hash_dir_cached(&pkg.root(), Some(&immutable))
             .with_context(|| format!("hashing sources of {} v{}", pkg.name, pkg.version))?;
+        // Git checkouts can move (e.g. Cargo's -shallow suffix) without the
+        // revision changing. Artifacts can embed their source directory.
+        if source.starts_with("git+") {
+            let root = pkg.root();
+            let relative = root.strip_prefix(&self.cargo_home).unwrap_or(&root);
+            h = sha256_hex(&serde_json::to_vec(&(h, relative))?);
+        }
         let extras = self.extra_inputs.for_package(pi);
         if !extras.is_empty() {
             let mut acc = h;

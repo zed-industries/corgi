@@ -557,6 +557,27 @@ fn fetch_populates_the_shared_cargo_home_without_building() {
     )
     .unwrap();
     initialize_git_repository(&dependency, "https://example.invalid/fetched-dependency");
+    let commit = Command::new("git")
+        .current_dir(&dependency)
+        .args([
+            "-c",
+            "user.name=Corgi Tests",
+            "-c",
+            "user.email=corgi@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Second revision",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&commit, "adding history to the dependency");
+    fs::create_dir_all(workspace.join(".cargo")).unwrap();
+    fs::write(
+        workspace.join(".cargo/config.toml"),
+        "[net]\ngit-fetch-with-cli = true\n",
+    )
+    .unwrap();
     fs::write(
         workspace.join("Cargo.toml"),
         format!(
@@ -575,6 +596,10 @@ fn fetch_populates_the_shared_cargo_home_without_building() {
         .map(|entry| entry.unwrap().path())
         .collect::<Vec<_>>();
     assert_eq!(checkout_roots.len(), 1);
+    let database = store
+        .join("cargo-home/git/db")
+        .join(checkout_roots[0].file_name().unwrap());
+    assert!(database.join("shallow").is_file());
     let checkouts = fs::read_dir(&checkout_roots[0])
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -585,6 +610,11 @@ fn fetch_populates_the_shared_cargo_home_without_building() {
         "pub const FETCHED: bool = true;\n"
     );
     assert!(!workspace.join("target").exists());
+    fs::rename(&dependency, directory.path.join("unavailable")).unwrap();
+    assert_success(
+        &invoke_corgi_offline(&workspace, "check", ["--locked"], &store),
+        "offline planning with the shallow checkout",
+    );
 }
 
 #[test]

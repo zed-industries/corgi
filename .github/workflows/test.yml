@@ -34,7 +34,18 @@ jobs:
         run: |
           "$BOOTSTRAP_CORGI" build --locked --bin corgi
       - name: Run unit tests
-        run: ./target/debug/corgi test --bin corgi
+        run: ./target/debug/corgi test --bin corgi --pending-uploads "$RUNNER_TEMP/tests.json"
+      - &publish-test-cache
+        name: Populate the macOS test cache
+        if: github.ref == 'refs/heads/main'
+        env:
+          CORGI_R2_WRITE_URL: https://9a5426ad4c05881db7cff829de5f13e4.r2.cloudflarestorage.com/corgi-build-cache
+          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_ACCESS_KEY_ID }}
+          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
+        run: |
+          if [[ -n "$CORGI_R2_ACCESS_KEY_ID" && -n "$CORGI_R2_SECRET_ACCESS_KEY" ]]; then
+            ./target/debug/corgi cache upload "$RUNNER_TEMP/tests.json"
+          fi
 
   integration:
     runs-on:
@@ -70,7 +81,8 @@ jobs:
           CORGI_CURL="$PWD/tests/support/cached-curl.py" ./target/debug/corgi fetch -C "$fixture/workspace"
           echo "CORGI_TEST_SHARED_STORE=$CORGI_STORE" >> "$GITHUB_ENV"
       - name: Run end-to-end tests
-        run: ./target/debug/corgi test --test end_to_end --force
+        run: ./target/debug/corgi test --test end_to_end --force --pending-uploads "$RUNNER_TEMP/tests.json"
+      - *publish-test-cache
 
   linux-integration:
     runs-on: namespace-profile-linux-ex;overrides.cache-tag=corgi-linux-integration
