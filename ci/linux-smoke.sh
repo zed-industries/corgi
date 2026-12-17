@@ -46,7 +46,9 @@ fn main() {
         std::net::TcpListener::bind("127.0.0.1:0").is_err(),
         "sandbox must deny sockets via seccomp"
     );
-    assert!(Command::new("sh").args(["-c", "true"]).status().unwrap().success());
+    for shell in ["sh", "/bin/sh", "/usr/bin/sh"] {
+        assert!(Command::new(shell).args(["-c", "true"]).status().unwrap().success());
+    }
     let object = PathBuf::from(env::var("OUT_DIR").unwrap()).join("answer.o");
     assert!(Command::new(env::var("CC").unwrap())
         .args(["-c", "answer.c", "-o"])
@@ -74,8 +76,14 @@ fn main() {
 EOF
 
 cargo generate-lockfile --offline --manifest-path "$fixture/Cargo.toml"
-result="$(cd "$fixture" && "$self_bin" run --target-dir "$temp_root/fixture-target")"
+# A different host sh must neither enter the sandbox nor invalidate its actions.
+mkdir "$temp_root/host-bin"
+ln -s /usr/bin/false "$temp_root/host-bin/sh"
+result="$(cd "$fixture" && PATH="$temp_root/host-bin:$PATH" "$self_bin" run --target-dir "$temp_root/fixture-target")"
 test "$result" = "42"
+result="$(cd "$fixture" && "$self_bin" run --target-dir "$temp_root/fixture-target" 2>"$temp_root/warm.log")"
+test "$result" = "42"
+grep -F '— 0 executed,' "$temp_root/warm.log"
 
 # The Rust triple is unchanged, but both native headers and linking must honor
 # the requested glibc version rather than reusing the host's Zig runtime.

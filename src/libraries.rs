@@ -53,6 +53,34 @@ impl LibrarySpec {
     }
 }
 
+/// Provision the host shell for managed Linux actions, including cross builds.
+pub fn ensure_linux_shell(store: &Store, host: &str) -> Result<PathBuf> {
+    // Use the Ubuntu 22.04 release binaries: newer dash builds require glibc 2.38.
+    let (archive, arch, sha256) = match host {
+        "x86_64-unknown-linux-gnu" => (
+            "archive.ubuntu.com/ubuntu",
+            "amd64",
+            "a539a1fc715f9f52cf9159e1f2c8d254a611d1f2c176a25ca7d99372fa76f4b8",
+        ),
+        "aarch64-unknown-linux-gnu" => (
+            "ports.ubuntu.com/ubuntu-ports",
+            "arm64",
+            "f0fbe9c11fc95291a6f9db517f94fec56a6534461d1d70c0da402ac2e89d8389",
+        ),
+        _ => bail!("no pinned Linux shell for host {host}"),
+    };
+    let dash = LibrarySpec {
+        name: "dash".into(),
+        url: format!(
+            "https://{archive}/pool/main/d/dash/dash_0.5.11+git20210903+057cd650a4ed-3build1_{arch}.deb"
+        ),
+        sha256: sha256.into(),
+        ..LibrarySpec::default()
+    };
+    let sysroot = ensure_sysroot(store, [&dash], host)?.context("missing Linux shell sysroot")?;
+    Ok(sysroot.root.join("bin/dash"))
+}
+
 /// GCC's C++ runtime that Linux glibc targets compile and link C++ against.
 ///
 /// `zig c++` would substitute Zig's own libc++, but Linux C++ code expects

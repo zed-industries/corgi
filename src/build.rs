@@ -5945,6 +5945,7 @@ pub fn fetch(store: Store, dir: &Path) -> Result<()> {
     }
     let corgi_toml = read_corgi_toml(&dir)?.unwrap_or_default();
     if (toolchain.source, host_platform) == (ToolchainSource::Managed, HostPlatform::Linux) {
+        crate::libraries::ensure_linux_shell(&store, &host)?;
         setup_llvm_tools(&store, &host)?;
         ensure_zig(&store, &host, &host, &corgi_toml.libraries)?;
     }
@@ -6367,16 +6368,17 @@ fn build_inner(
         .as_ref()
         .map(|native| native.runtime_paths.clone())
         .unwrap_or_default();
-    let host_dependencies =
+    let (shell, host_dependencies) =
         if host_platform == HostPlatform::Linux && toolchain_source == ToolchainSource::Managed {
-            let (paths, identity) = host_runtime_paths(&store, Path::new(&rustc))?;
+            let shell = crate::libraries::ensure_linux_shell(&store, &host)?;
+            let (paths, identity) = host_runtime_paths(&store, Path::new(&rustc), &shell)?;
             runtime_paths.extend(paths);
-            identity
+            (Some(shell), identity)
         } else {
-            String::new()
+            (None, String::new())
         };
     let sandbox = match host_platform {
-        HostPlatform::Linux => Sandbox::Linux(setup_linux_sandbox(&store, runtime_paths)?),
+        HostPlatform::Linux => Sandbox::Linux(setup_linux_sandbox(&store, runtime_paths, shell)?),
         HostPlatform::Darwin => Sandbox::Darwin(setup_macos_sandbox(
             &store,
             Path::new(&rustc),

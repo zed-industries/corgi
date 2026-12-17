@@ -19,13 +19,18 @@ const SANDBOX_FLAG: &str = "--corgi-linux-sandbox";
 pub struct LinuxSandbox {
     pub executable: PathBuf,
     pub runtime_paths: Vec<PathBuf>,
+    shell: Option<PathBuf>,
 }
 
 pub fn is_sandbox_invocation(argv: &[OsString]) -> bool {
     argv.get(1).is_some_and(|arg| arg == SANDBOX_FLAG)
 }
 
-pub fn setup_linux_sandbox(store: &Store, mut runtime_paths: Vec<PathBuf>) -> Result<LinuxSandbox> {
+pub fn setup_linux_sandbox(
+    store: &Store,
+    mut runtime_paths: Vec<PathBuf>,
+    shell: Option<PathBuf>,
+) -> Result<LinuxSandbox> {
     ensure!(cfg!(target_os = "linux"), "Linux sandboxing requires Linux");
     let executable =
         std::env::current_exe().context("locating current corgi executable for Linux sandbox")?;
@@ -33,6 +38,7 @@ pub fn setup_linux_sandbox(store: &Store, mut runtime_paths: Vec<PathBuf>) -> Re
     Ok(LinuxSandbox {
         executable,
         runtime_paths,
+        shell,
     })
 }
 
@@ -40,9 +46,12 @@ pub fn setup_linux_sandbox(store: &Store, mut runtime_paths: Vec<PathBuf>) -> Re
 ///
 /// Only inspect Corgi, the verified compiler, and the shell. Never run `ldd`
 /// on source-controlled or generated executables.
-pub fn host_runtime_paths(store: &Store, rustc: &Path) -> Result<(Vec<PathBuf>, String)> {
-    let shell = crate::native_toolchain::find_executable("sh")?;
-    let mut paths = BTreeSet::from([shell.clone()]);
+pub fn host_runtime_paths(
+    store: &Store,
+    rustc: &Path,
+    shell: &Path,
+) -> Result<(Vec<PathBuf>, String)> {
+    let mut paths = BTreeSet::new();
     // `ldd` can report the loader under its canonical /usr/lib name while the
     // ELF interpreter still names /lib64 (notably on Arch's merged /usr).
     let interpreter = match std::env::consts::ARCH {
@@ -51,19 +60,11 @@ pub fn host_runtime_paths(store: &Store, rustc: &Path) -> Result<(Vec<PathBuf>, 
         architecture => bail!("managed Linux runtime does not support {architecture}"),
     };
     paths.insert(PathBuf::from(interpreter));
-    // find_executable canonicalizes the selected path, but bare "sh" spawns
-    // still need the name that PATH resolves inside the sandbox.
-    for directory in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-        let alias = directory.join("sh");
-        if alias.is_absolute()
-            && fs::canonicalize(&alias)
-                .as_ref()
-                .is_ok_and(|resolved| resolved == &shell)
-        {
-            paths.insert(alias);
-        }
-    }
-    for executable in [std::env::current_exe()?, rustc.to_path_buf(), shell] {
+    for executable in [
+        std::env::current_exe()?,
+        rustc.to_path_buf(),
+        shell.to_path_buf(),
+    ] {
         let output = Command::new("ldd")
             .arg(&executable)
             .output()
@@ -100,7 +101,10 @@ pub fn host_runtime_paths(store: &Store, rustc: &Path) -> Result<(Vec<PathBuf>, 
     }
     // The host supplies glibc and the compiler's ubiquitous zlib and GCC
     // unwind runtimes. Key other host dependencies, including the shell.
-    let mut dependencies = BTreeMap::new();
+    let mut dependencies = BTreeMap::from([(
+        shell.to_path_buf(),
+        ("dash".to_owned(), sha256_file(shell)?),
+    )]);
     for path in &paths {
         let requested_name = path
             .file_name()
@@ -193,6 +197,12 @@ impl LinuxSandbox {
         }
 
         let mut mounts = BTreeMap::new();
+        // Both PATH lookup and shebangs must run the shell in the action key.
+        if let Some(shell) = &self.shell {
+            for path in ["/bin/sh", "/usr/bin/sh"] {
+                mounts.insert(PathBuf::from(path), Mount::ReadOnly(shell.clone()));
+            }
+        }
         for grant in &runtime {
             for destination in grant.destinations() {
                 // A runtime parent already exposes this symlink and its target is
@@ -1518,6 +1528,7 @@ mod tests {
             LinuxSandbox {
                 executable: PathBuf::from("/corgi"),
                 runtime_paths: Vec::new(),
+                shell: None,
             }
         }
     }
