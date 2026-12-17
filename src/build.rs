@@ -5632,6 +5632,7 @@ pub struct BuildOpts {
     /// Cargo package names excluded from `--workspace` by `--exclude`.
     pub exclude: Vec<String>,
     pub features: Vec<String>,
+    pub all_features: bool,
     pub no_default_features: bool,
     pub target: Option<String>,
     pub target_dir: Option<PathBuf>,
@@ -5754,6 +5755,7 @@ fn report_run(
             }),
             target: opts.target.clone(),
             features: selected_features,
+            all_features: opts.all_features,
             no_default_features: opts.no_default_features,
             incremental: !opts.no_incremental,
             no_run: opts.no_run,
@@ -6113,6 +6115,7 @@ fn build_inner(
         packages,
         exclude,
         features,
+        all_features,
         no_default_features,
         target: requested_target,
         target_dir,
@@ -6416,15 +6419,22 @@ fn build_inner(
                 .map(|(name, _)| name.clone())
         })
     });
-    // Without --no-default-features, package selection does not affect resolution.
-    // With it, the selection determines which defaults to restore. Include that
-    // request before metadata is available; manifest fingerprinting below covers
-    // changes to declared defaults and default members. Unrelated root definitions,
-    // tools, env probes, and comments must not even cost a replan.
+    // Selection affects resolution when we expand all features or restore
+    // unselected defaults. Manifests supply the actual feature names later.
     let roots_id = sha256_hex(format!("{resolution_roots:?}").as_bytes());
-    let suppressed_defaults = no_default_features.then_some((&packages, all_roots));
-    let features_id =
-        sha256_hex(format!("{selected_features:?}\0{suppressed_defaults:?}").as_bytes());
+    let feature_scope = (all_features || no_default_features).then_some((
+        all_features,
+        no_default_features,
+        &packages,
+        &exclude,
+        all_roots,
+    ));
+    // Explicit feature plans may have cached incomplete metadata before 0.1.125.
+    let mut feature_key = format!("{selected_features:?}\0{feature_scope:?}");
+    if !selected_features.is_empty() {
+        feature_key.push_str("\0optional-metadata");
+    }
+    let features_id = sha256_hex(feature_key.as_bytes());
     targets.normalize();
     let target_set = format!("{targets:?}");
     let requested_profile = profile
@@ -6526,6 +6536,12 @@ fn build_inner(
             let mut meta_cmd = cargo_command();
             meta_cmd.args(["metadata", "--format-version", "1", "--locked"]);
             meta_cmd.arg("--manifest-path").arg(&manifest);
+            // Default metadata omits optional dependencies, including transitive
+            // ones. Ask for the superset of package descriptions, not a second
+            // feature resolution: only the unit graph decides what gets built.
+            if all_features || !selected_features.is_empty() {
+                meta_cmd.arg("--all-features");
+            }
             if build_std {
                 meta_cmd.env("RUSTC_BOOTSTRAP", "1");
             }
@@ -6587,8 +6603,7 @@ fn build_inner(
                     ug_cmd.arg("--workspace");
                 }
             }
-            let effective_features = if no_default_features {
-                ug_cmd.arg("--no-default-features");
+            let effective_features = if all_features || no_default_features {
                 let package_indices = meta
                     .packages
                     .iter()
@@ -6603,12 +6618,33 @@ fn build_inner(
                     &exclude,
                     mode,
                 )?;
-                preserve_unselected_defaults(
-                    &meta,
-                    resolution_roots.as_deref(),
-                    selected.as_ref(),
-                    &selected_features,
-                )
+                if all_features {
+                    // Cargo sees the fixed resolution roots, not just the
+                    // selected packages. Don't enable sibling features for -p.
+                    let mut features = selected_features.clone();
+                    if let Some(selected) = selected {
+                        for index in selected {
+                            let package = &meta.packages[index];
+                            features.extend(
+                                package
+                                    .features
+                                    .keys()
+                                    .map(|feature| format!("{}/{feature}", package.name)),
+                            );
+                        }
+                    } else {
+                        ug_cmd.arg("--all-features");
+                    }
+                    features
+                } else {
+                    ug_cmd.arg("--no-default-features");
+                    preserve_unselected_defaults(
+                        &meta,
+                        resolution_roots.as_deref(),
+                        selected.as_ref(),
+                        &selected_features,
+                    )
+                }
             } else {
                 selected_features.clone()
             };

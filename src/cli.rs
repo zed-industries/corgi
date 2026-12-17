@@ -210,7 +210,7 @@ pub struct BuildArgs {
     #[arg(long)]
     pub no_default_features: bool,
 
-    /// Unsupported; use corgi roots and test intentional feature combinations
+    /// Enable all features of the selected packages
     #[arg(long)]
     pub all_features: bool,
 
@@ -804,7 +804,7 @@ mod tests {
     }
 
     #[test]
-    fn all_features_is_parsed_for_the_actionable_runtime_error() {
+    fn clippy_accepts_all_features() {
         let cli = Cli::try_parse_from(["corgi", "clippy", "--all-features"]).unwrap();
         let Some(Command::Clippy(args)) = cli.command else {
             panic!("clippy command not parsed");

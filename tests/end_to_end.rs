@@ -4019,26 +4019,57 @@ fn package_target_selectors_reach_cargo_planning() {
 }
 
 #[test]
-fn all_features_explains_the_corgi_alternative() {
-    for command in ["build", "bench", "check", "clippy", "run", "test"] {
-        let output = invoke_corgi(
-            &fixture_path("benchmark-targets"),
-            command,
-            ["--all-features"],
-        );
+fn optional_dependencies_follow_explicit_and_all_feature_requests() {
+    let directory = TestDirectory::new("optional-feature-metadata");
+    let workspace = directory.path.join("workspace");
+    let store = shared_store(&directory);
+    copy_directory(&fixture_path("feature-selection"), &workspace);
+    // A workspace member is always present in metadata, even when disabled.
+    // Use an external dependency so default metadata really omits its package.
+    copy_directory(
+        &fixture_path("no-default-features/plain"),
+        &directory.path.join("plain"),
+    );
+    let manifest = workspace.join("app/Cargo.toml");
+    let contents = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        manifest,
+        format!("{contents}\nplain = {{ path = \"../../plain\", optional = true }}\n"),
+    )
+    .unwrap();
 
-        assert_failure(&output, &format!("corgi {command} --all-features"));
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(
-                "--all-features is not supported. Use corgi roots and explicitly test the feature combinations you care about."
-            ),
-            "{stderr}"
-        );
-        assert!(
-            !stderr.contains("Resolving") && !stderr.contains("Building"),
-            "`--all-features` reached build planning:\n{stderr}"
-        );
+    for (args, app, sibling) in [
+        (vec!["--workspace"], vec![], vec![]),
+        (
+            vec!["-p", "app", "--features", "plain"],
+            vec!["plain"],
+            vec![],
+        ),
+        (
+            vec!["-p", "app", "--all-features"],
+            vec!["plain", "special"],
+            vec![],
+        ),
+        (
+            vec!["--workspace", "--all-features"],
+            vec!["plain", "special"],
+            vec!["special"],
+        ),
+    ] {
+        let output = corgi_command()
+            .current_dir(&workspace)
+            .args(["clippy", "--all-targets"])
+            .args(&args)
+            .env("CORGI_STORE", &store)
+            .output()
+            .unwrap();
+        assert_success(&output, &format!("clippy {args:?}"));
+        let report = report_for_workspace(&store, &workspace);
+        assert_package_features(&report, "app", &app);
+        assert_package_features(&report, "sibling", &sibling);
+        if app.contains(&"plain") {
+            assert_package_features(&report, "plain", &[]);
+        }
     }
 }
 

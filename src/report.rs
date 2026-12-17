@@ -76,6 +76,7 @@ pub struct Command {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub features: Vec<String>,
+    pub all_features: bool,
     pub no_default_features: bool,
     pub incremental: bool,
     pub no_run: bool,
@@ -753,6 +754,7 @@ mod tests {
                 profile: "dev".into(),
                 target: None,
                 features: vec![],
+                all_features: false,
                 no_default_features: false,
                 incremental: true,
                 no_run: false,

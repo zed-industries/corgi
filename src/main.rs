@@ -188,11 +188,6 @@ fn real_main() -> Result<()> {
                              test_timeout: Option<std::time::Duration>,
                              test_filters: Vec<String>,
                              exec_args: Vec<String>| {
-                if args.all_features {
-                    anyhow::bail!(
-                        "--all-features is not supported. Use corgi roots and explicitly test the feature combinations you care about."
-                    );
-                }
                 anyhow::ensure!(
                     args.message_format == cli::MessageFormat::Human
                         || matches!(mode, build::Mode::Build),
@@ -245,6 +240,7 @@ fn real_main() -> Result<()> {
                         packages: args.packages,
                         exclude,
                         features: args.features,
+                        all_features: args.all_features,
                         no_default_features: args.no_default_features,
                         target: args.target,
                         target_dir: args.target_dir,
