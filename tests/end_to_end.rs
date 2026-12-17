@@ -3809,6 +3809,87 @@ fn changing_an_executable_environment_input_reuses_the_library() {
 }
 
 #[test]
+fn changing_a_binary_only_dependency_reuses_the_library() {
+    let directory = TestDirectory::new("binary-only-dependency");
+    let workspace = directory.path.join("workspace");
+    let store = shared_store(&directory);
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir_all(workspace.join("resources/src")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+[lib]
+name = "shared"
+[dependencies]
+stamp = { package = "resources", path = "resources" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("corgi.toml"),
+        r#"[binary-only-dependencies]
+app = ["stamp"]
+[env.BUILD_STAMP]
+inherit = true
+packages = ["resources"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("resources/Cargo.toml"),
+        "[package]\nname = \"resources\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("resources/src/lib.rs"),
+        r#"pub const VERSION: &str = env!("BUILD_STAMP");"#,
+    )
+    .unwrap();
+    fs::write(workspace.join("src/lib.rs"), "pub fn start() {}").unwrap();
+    fs::write(
+        workspace.join("src/main.rs"),
+        r#"fn main() { shared::start(); println!("{}", stamp::VERSION); }"#,
+    )
+    .unwrap();
+    for stamp in ["first", "second"] {
+        let output = corgi_command()
+            .current_dir(&workspace)
+            .args(["run", "--bin", "app"])
+            .env("CORGI_STORE", &store)
+            .env("BUILD_STAMP", stamp)
+            .output()
+            .unwrap();
+        assert_success(&output, "run with binary-only resources");
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), stamp);
+    }
+    let report = report_for_workspace(&store, &workspace);
+    assert_unit_cache(&report, "app", "compile", "shared", "hit");
+
+    // A bad declaration must fail compilation, not hide an input from the key.
+    fs::write(
+        workspace.join("src/lib.rs"),
+        "pub fn start() { println!(\"{}\", stamp::VERSION); }",
+    )
+    .unwrap();
+    let rejected = corgi_command()
+        .current_dir(&workspace)
+        .args(["build", "--bin", "app"])
+        .env("CORGI_STORE", &store)
+        .env("BUILD_STAMP", "second")
+        .output()
+        .unwrap();
+    assert_failure(&rejected, "use a binary-only dependency in the library");
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        stderr.contains("E0433") && stderr.contains("stamp"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn cargo_bin_name_follows_target_identity_including_test_harnesses() {
     let directory = TestDirectory::new("cargo-bin-name");
     fs::write(

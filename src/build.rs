@@ -2681,6 +2681,9 @@ struct CorgiToml {
     env: std::collections::BTreeMap<String, EnvProbe>,
     #[serde(default)]
     roots: std::collections::BTreeMap<String, RootDef>,
+    /// Workspace package -> extern crate names used only by its binary targets.
+    #[serde(default, rename = "binary-only-dependencies")]
+    binary_only_dependencies: HashMap<String, BTreeSet<String>>,
     /// Target-specific flags replace Cargo configuration for matching triples.
     #[serde(default)]
     rustflags: std::collections::BTreeMap<String, Vec<String>>,
@@ -6707,8 +6710,24 @@ fn build_inner(
     let root_packages = select_root_packages(&meta, &pkgs, all_roots, &packages, &exclude, mode)?;
     let ug: meta::UnitGraph = serde_json::from_str(&ug_json).context("parsing unit-graph")?;
     let targets_without_harness = targets_without_harness(&meta)?;
-    let mut units =
-        translate_unit_graph(&ug, &pkgs, root_packages.as_ref(), &targets_without_harness)?;
+    let binary_only_dependencies = meta
+        .workspace_members
+        .iter()
+        .filter_map(|id| {
+            let &index = pkgs.get(id)?;
+            let names = corgi_toml
+                .binary_only_dependencies
+                .get(&meta.packages[index].name)?;
+            Some((index, names))
+        })
+        .collect();
+    let mut units = translate_unit_graph(
+        &ug,
+        &pkgs,
+        root_packages.as_ref(),
+        &targets_without_harness,
+        &binary_only_dependencies,
+    )?;
     let missing_root_packages = root_packages
         .iter()
         .flat_map(|packages| packages.iter())
@@ -8229,6 +8248,7 @@ fn translate_unit_graph(
     pkgs: &HashMap<String, usize>,
     root_packages: Option<&BTreeSet<usize>>,
     targets_without_harness: &HashSet<(usize, String, String)>,
+    binary_only_dependencies: &HashMap<usize, &BTreeSet<String>>,
 ) -> Result<Vec<Unit>> {
     let mut units: Vec<Unit> = Vec::with_capacity(g.units.len());
     for u in &g.units {
@@ -8273,6 +8293,18 @@ fn translate_unit_graph(
         let mut deps = Vec::new();
         for d in &u.dependencies {
             let role = if matches!(kinds[d.index], Kind::Lib) && !matches!(kinds[i], Kind::Bsr) {
+                // Remove the extern itself, not just its cache key. An accidental
+                // library reference must fail at rustc. Build scripts have a
+                // separate dependency namespace, and bin test harnesses keep it.
+                if !matches!(kinds[i], Kind::Bsc)
+                    && !u.target.kind.iter().any(|kind| kind == "bin")
+                    && units[i].pkg != units[d.index].pkg
+                    && binary_only_dependencies
+                        .get(&units[i].pkg)
+                        .is_some_and(|names| names.contains(&d.extern_crate_name))
+                {
+                    continue;
+                }
                 let mut modifiers = Vec::new();
                 if units[i].is_std && !d.public {
                     modifiers.push("priv");
@@ -14301,8 +14333,14 @@ mod named_root_tests {
         let packages = HashMap::from([("cloud".to_string(), 0), ("shared".to_string(), 1)]);
         let selected = BTreeSet::from([0, 1]);
 
-        let units =
-            translate_unit_graph(&graph, &packages, Some(&selected), &HashSet::new()).unwrap();
+        let units = translate_unit_graph(
+            &graph,
+            &packages,
+            Some(&selected),
+            &HashSet::new(),
+            &HashMap::new(),
+        )
+        .unwrap();
 
         assert_eq!(units.len(), 2);
         assert!(units.iter().all(|unit| unit.is_root));
@@ -14453,7 +14491,8 @@ mod unit_graph_tests {
         .unwrap();
         let packages = HashMap::from([("corgi".to_string(), 0)]);
 
-        let units = translate_unit_graph(&graph, &packages, None, &HashSet::new()).unwrap();
+        let units = translate_unit_graph(&graph, &packages, None, &HashSet::new(), &HashMap::new())
+            .unwrap();
 
         let integration_test = units
             .iter()
@@ -14513,7 +14552,8 @@ mod unit_graph_tests {
         .unwrap();
         let packages = HashMap::from([("std".to_string(), 0), ("core".to_string(), 1)]);
 
-        let units = translate_unit_graph(&graph, &packages, None, &HashSet::new()).unwrap();
+        let units = translate_unit_graph(&graph, &packages, None, &HashSet::new(), &HashMap::new())
+            .unwrap();
 
         assert!(units[0].is_std);
         assert_eq!(
