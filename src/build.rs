@@ -1826,6 +1826,8 @@ struct CompileActionSpec {
     crate_type: String,
     source: String,
     target: PlannedActionTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codeview_object_directory: Option<String>,
     platform: String,
     features: Vec<String>,
     dependencies: Vec<PlannedActionDependency>,
@@ -2349,6 +2351,8 @@ fn compute_action_plans(ctx: &Ctx, export_only: Option<&Path>) -> Result<Vec<Act
                     edition: unit.target.edition.clone(),
                     test_harness: unit.test_harness,
                 },
+                codeview_object_directory: crate::windows::is_supported_target(&platform)
+                    .then(|| "/dc/objects".to_string()),
                 platform,
                 features,
                 dependencies,
@@ -12819,6 +12823,13 @@ fn compile(
             pkg.name,
             pkg.version
         ));
+    }
+    // CodeView records the full object path inside each rlib. Keep the random
+    // staging directory out of both the artifact and its cache key. The last
+    // matching prefix wins, even when the store is inside the workspace.
+    if let Some(directory) = &spec.codeview_object_directory {
+        cmd.arg("--remap-path-prefix")
+            .arg(format!("{}={directory}", outdir.display()));
     }
     // Config rustflags go last, as cargo appends them: later flags win, so
     // the config can override anything tool-chosen.

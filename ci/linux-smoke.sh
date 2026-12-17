@@ -279,13 +279,18 @@ fn main() {
     println!("cargo::rustc-link-arg-bin=windows-fixture=/STACK:8388608");
 }
 EOF
+cat > "$windows_fixture/src/lib.rs" <<'EOF'
+pub fn check_answer(value: i32) {
+    assert_eq!(value, 42);
+}
+EOF
 cat > "$windows_fixture/src/main.rs" <<'EOF'
 unsafe extern "C" {
     fn win_answer() -> i32;
 }
 
 fn main() {
-    println!("{}", unsafe { win_answer() });
+    windows_fixture::check_answer(unsafe { win_answer() });
 }
 EOF
 
@@ -298,9 +303,18 @@ for win_target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
       --target-dir "$temp_root/windows-target")
   done
 done
-python3 - "$temp_root/windows-target" <<'EOF'
+python3 - "$temp_root/windows-target" "$CORGI_STORE" <<'EOF'
 import pathlib, struct, sys
 root = pathlib.Path(sys.argv[1])
+store = pathlib.Path(sys.argv[2])
+# A per-invocation object path in CodeView changes the rlib digest even
+# when the machine code is identical. Check the actual cached archives.
+libraries = list((store / "pool-link").glob("libwindows_fixture-*.rlib"))
+assert libraries, "missing Windows fixture libraries"
+for library in libraries:
+    data = library.read_bytes()
+    assert str(store / "tmp").encode() not in data, f"{library}: leaked staging path"
+    assert b"/dc/objects/" in data, f"{library}: missing remapped CodeView object path"
 expected = {
     "x86_64-pc-windows-msvc": 0x8664,
     "aarch64-pc-windows-msvc": 0xAA64,
