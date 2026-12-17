@@ -25,7 +25,9 @@ def cache_request(arguments):
             output = next(arguments, None)
             if output is None:
                 return None
-        elif argument in ("--proto", "--proto-redir"):
+        elif argument in (
+            "--proto", "--proto-redir", "--connect-timeout", "--max-time", "--max-filesize"
+        ):
             value = next(arguments, None)
             if value is None:
                 return None
@@ -33,7 +35,7 @@ def cache_request(arguments):
         else:
             if argument.startswith(("https://", "http://")):
                 urls += 1
-            elif argument not in ("-sSfL", "--silent", "--show-error", "--fail", "--location"):
+            elif argument not in ("-q", "-sSfL", "--silent", "--show-error", "--fail", "--location"):
                 return None
             forwarded.append(argument)
     # Error and redirect bodies must not become cached artifacts.

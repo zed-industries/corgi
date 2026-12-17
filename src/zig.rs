@@ -70,9 +70,27 @@ pub fn asset(host: &str) -> Result<Asset> {
 
 pub fn url(asset: &Asset) -> String {
     format!(
-        "https://ziglang.org/download/{VERSION}/zig-{}-{VERSION}.tar.xz",
-        asset.platform
+        "https://ziglang.org/download/{VERSION}/{}.tar.xz",
+        archive_root(asset)
     )
+}
+
+pub fn mirrors(asset: &Asset) -> impl Iterator<Item = String> + '_ {
+    use std::hash::{BuildHasher, RandomState};
+
+    // Rotate through a bounded subset of ziglang.org/download/community-mirrors.txt
+    // so concurrent cold starts don't all hit the same volunteer host.
+    let mut hosts = [
+        "https://zig.linus.dev/zig",
+        "https://pkg.hexops.org/zig",
+        "https://zig.mirror.mschae23.de/zig",
+    ];
+    let start = RandomState::new().hash_one(asset.platform) as usize % hosts.len();
+    hosts.rotate_left(start);
+    hosts
+        .into_iter()
+        .take(2)
+        .map(|host| format!("{host}/{}.tar.xz?source=corgi", archive_root(asset)))
 }
 
 pub fn archive_root(asset: &Asset) -> String {

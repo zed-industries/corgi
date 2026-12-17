@@ -3339,6 +3339,14 @@ fn ensure_tool_shims(
 
 /// Fetch + verify + unpack a pinned tool into the store (atomic, lock-free).
 fn ensure_tool(store: &Store, t: &ToolSpec) -> Result<PathBuf> {
+    ensure_tool_with_mirrors(store, t, std::iter::empty())
+}
+
+fn ensure_tool_with_mirrors(
+    store: &Store,
+    t: &ToolSpec,
+    mirrors: impl Iterator<Item = String>,
+) -> Result<PathBuf> {
     let exported = if !t.bin.is_empty() { &t.bin } else { &t.path };
     let dest = store
         .root
@@ -3366,7 +3374,7 @@ fn ensure_tool(store: &Store, t: &ToolSpec) -> Result<PathBuf> {
     let unpack = work.join("unpack");
     fs::create_dir_all(&unpack)?;
     let archive = work.join("archive");
-    download_pinned("tool", &t.name, &t.url, &t.auth, &t.sha256, &archive)?;
+    download_tool(t, mirrors, &archive)?;
     unpack_tar_or_zip(&archive, &unpack)
         .with_context(|| format!("unpack failed for tool {}", t.name))?;
     if !unpack.join(exported).exists() {
@@ -3383,6 +3391,41 @@ fn ensure_tool(store: &Store, t: &ToolSpec) -> Result<PathBuf> {
     Ok(dest.join(exported))
 }
 
+fn download_tool(
+    t: &ToolSpec,
+    mirrors: impl Iterator<Item = String>,
+    archive: &Path,
+) -> Result<()> {
+    for url in mirrors {
+        // Don't send curlrc credentials to mirrors or let a slow mirror stall fallback.
+        let mut curl = crate::curl();
+        curl.args(["-q", "--proto", "=https", "--max-filesize", "128M"])
+            .args(["--connect-timeout", "4", "--max-time", "15"]);
+        match download_public(&mut curl, &url, archive)
+            .and_then(|()| verify_archive("tool", &t.name, &t.sha256, archive))
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => status!("Retrying", "{} mirror {url}: {error:#}", t.name),
+        }
+    }
+    download_pinned("tool", &t.name, &t.url, &t.auth, &t.sha256, archive)
+}
+
+fn download_public(curl: &mut Command, url: &str, archive: &Path) -> Result<()> {
+    let status = curl.args(["-sSfL", "-o"]).arg(archive).arg(url).status()?;
+    ensure!(status.success(), "download failed: {url} ({status})");
+    Ok(())
+}
+
+fn verify_archive(kind: &str, name: &str, sha256: &str, archive: &Path) -> Result<()> {
+    let actual = crate::store::sha256_file(archive)?;
+    ensure!(
+        actual == sha256,
+        "sha256 mismatch for {kind} {name}: manifest pins {sha256}, archive is {actual}"
+    );
+    Ok(())
+}
+
 /// Download `url` to `archive`, verifying it against `sha256` when non-empty.
 ///
 /// `kind` and `name` only label errors ("tool protoc", "library libxcb1").
@@ -3397,16 +3440,7 @@ pub(crate) fn download_pinned(
     archive: &Path,
 ) -> Result<()> {
     match auth {
-        "" => {
-            let st = crate::curl()
-                .args(["-sSfL", "-o"])
-                .arg(archive)
-                .arg(url)
-                .status()?;
-            if !st.success() {
-                bail!("download failed: {url}");
-            }
-        }
+        "" => download_public(&mut crate::curl(), url, archive)?,
         "github" => {
             let (repo, tag, asset) = parse_github_release_url(url).with_context(|| {
                 format!("{kind} {name}: auth = \"github\" requires a github.com release-asset url")
@@ -3442,10 +3476,7 @@ pub(crate) fn download_pinned(
     // time. Every corgi.toml [tools.*] entry sets a non-empty sha256, so their
     // hard-pin behavior is unchanged.
     if !sha256.is_empty() {
-        let actual = crate::store::sha256_file(archive)?;
-        if actual != sha256 {
-            bail!("sha256 mismatch for {kind} {name}: manifest pins {sha256}, archive is {actual}");
-        }
+        verify_archive(kind, name, sha256, archive)?;
     }
     Ok(())
 }
@@ -3972,20 +4003,9 @@ fn ensure_zig_executable(store: &Store, host: &str) -> Result<PathBuf> {
         url: crate::zig::url(&asset),
         sha256: asset.sha256.to_string(),
         bin: format!("{archive_root}/zig"),
-        command: None,
-        path: String::new(),
-        env: String::new(),
-        packages: Vec::new(),
-        targets: Vec::new(),
-        hosts: Vec::new(),
-        auth: String::new(),
+        ..ToolSpec::default()
     };
-    ensure_tool(store, &spec)?;
-    Ok(store
-        .root
-        .join("tools")
-        .join(format!("zig-{}", crate::zig::VERSION))
-        .join(&spec.bin))
+    ensure_tool_with_mirrors(store, &spec, crate::zig::mirrors(&asset))
 }
 
 /// Provision Zig wrappers for `target`, including the target's declared
