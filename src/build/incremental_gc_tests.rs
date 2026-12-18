@@ -1,6 +1,4 @@
 use super::*;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
@@ -8,13 +6,13 @@ fn active_incremental_state_survives_collection_without_blocking_other_units() {
     let fixture = Fixture::new();
     let active = fixture.entry("active");
     let stale = fixture.entry("stale");
-    let mut compiler = LockProcess::new(&active);
-    compiler.command(b'l');
+    let compiler = open_incremental_lock(&active).unwrap();
+    compiler.try_lock().unwrap();
     assert_eq!(clean_trim(&fixture.store, None).unwrap().1, 1);
     assert!(active.join("session").exists());
     assert!(active.with_extension("lock").exists());
     assert!(!stale.exists());
-    compiler.command(b'u');
+    drop(compiler);
     assert_eq!(clean_trim(&fixture.store, None).unwrap().1, 1);
     assert!(!active.exists());
 }
@@ -45,45 +43,30 @@ fn stale_state_is_retired_but_fresh_state_and_lockfiles_remain() {
 }
 
 #[test]
-fn collection_preserves_lock_identity_for_another_process_with_an_open_handle() {
+fn collection_preserves_lock_identity_for_preopened_handles() {
     let fixture = Fixture::new();
     let dir = fixture.entry("unit");
-    // This process has opened the lockfile but has not yet locked it.
-    let mut waiter = LockProcess::new(&dir);
+    // On Linux and macOS, flock locks belong to open file descriptions.
+    // Independent opens (not try_clone/dup) contend even in one process,
+    // so these handles reproduce a waiter and compiler without subprocesses.
+    let waiter = open_incremental_lock(&dir).unwrap();
     assert_eq!(clean_trim(&fixture.store, None).unwrap().1, 1);
     assert!(!dir.exists());
     let compiler = prepare_incremental_dir(&dir).unwrap();
     assert!(dir.is_dir());
-    waiter.command(b'b');
+    assert!(matches!(
+        waiter.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
     drop(compiler);
-    waiter.command(b'l');
+    waiter.try_lock().unwrap();
     let newcomer = open_incremental_lock(&dir).unwrap();
     assert!(matches!(
         newcomer.try_lock(),
         Err(fs::TryLockError::WouldBlock)
     ));
-    waiter.command(b'u');
+    drop(waiter);
     newcomer.try_lock().unwrap();
-}
-
-#[test]
-fn incremental_lock_child() {
-    let Some(dir) = std::env::var_os("CORGI_INCREMENTAL_LOCK_TEST") else {
-        return;
-    };
-    let lock = open_incremental_lock(Path::new(&dir)).unwrap();
-    println!("LOCK_READY");
-    std::io::stdout().flush().unwrap();
-    for command in std::io::stdin().lock().bytes() {
-        match command.unwrap() {
-            b'l' => lock.try_lock().unwrap(),
-            b'b' => assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock))),
-            b'u' => lock.unlock().unwrap(),
-            other => panic!("unexpected lock command {other}"),
-        }
-        println!("LOCK_READY");
-        std::io::stdout().flush().unwrap();
-    }
 }
 
 struct Fixture {
@@ -123,67 +106,5 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.store.root).unwrap();
-    }
-}
-
-struct LockProcess {
-    child: Child,
-    input: Option<ChildStdin>,
-    output: BufReader<ChildStdout>,
-}
-
-impl LockProcess {
-    fn new(dir: &Path) -> Self {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "build::incremental_gc_tests::incremental_lock_child",
-                "--nocapture",
-            ])
-            .env("CORGI_INCREMENTAL_LOCK_TEST", dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let input = child.stdin.take();
-        let output = BufReader::new(child.stdout.take().unwrap());
-        let mut process = Self {
-            child,
-            input,
-            output,
-        };
-        process.ready();
-        process
-    }
-
-    fn ready(&mut self) {
-        loop {
-            let mut line = String::new();
-            assert_ne!(
-                self.output.read_line(&mut line).unwrap(),
-                0,
-                "lock child exited"
-            );
-            if line.contains("LOCK_READY") {
-                return;
-            }
-        }
-    }
-
-    fn command(&mut self, command: u8) {
-        self.input.as_mut().unwrap().write_all(&[command]).unwrap();
-        self.ready();
-    }
-}
-
-impl Drop for LockProcess {
-    fn drop(&mut self) {
-        self.input.take();
-        if std::thread::panicking() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        } else {
-            assert!(self.child.wait().unwrap().success());
-        }
     }
 }
