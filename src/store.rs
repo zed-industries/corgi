@@ -462,8 +462,12 @@ impl Store {
                 }
             }
         }
-        // Directories (e.g. source checkouts) can't be opened for
-        // append; fall back to a read-only handle, which futimens accepts.
+        // The executable in pool-link can be a hard link to this blob. Even
+        // opening it for append makes Linux reject concurrent exec with
+        // ETXTBSY. Unix futimens works with a read-only descriptor.
+        #[cfg(unix)]
+        let opened = fs::File::open(path);
+        #[cfg(not(unix))]
         let opened = fs::File::options()
             .append(true)
             .open(path)
@@ -1584,6 +1588,41 @@ mod manifest_publication_tests {
             })
             .unwrap();
         assert_eq!(fs::read(&cas_path).unwrap(), payload);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retention_does_not_open_pooled_executables_for_writing() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+
+        let fixture = TestStore::new();
+        let store = &fixture.store;
+        fs::create_dir(store.root.join("pool-link")).unwrap();
+        let hash = store.insert_bytes(b"build script").unwrap();
+        let pooled = store
+            .materialize_pool_link(&hash, "build-script", true)
+            .unwrap();
+        let blob = store.cache_path(&hash);
+        fs::File::open(&blob)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+
+        // Watch the inode instead of racing an exec against a short-lived fd.
+        let path = std::ffi::CString::new(pooled.as_os_str().as_encoded_bytes()).unwrap();
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let mut events = unsafe { fs::File::from_raw_fd(fd) };
+        let watch = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_CLOSE_WRITE) };
+        assert!(watch >= 0, "{}", std::io::Error::last_os_error());
+
+        Store::touch_used(&blob);
+        assert!(fs::metadata(&pooled).unwrap().modified().unwrap() > SystemTime::UNIX_EPOCH);
+        assert_eq!(
+            events.read(&mut [0; 256]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
