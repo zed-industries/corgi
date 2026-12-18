@@ -4746,7 +4746,13 @@ fn clean_trim(store: &Store, older_than: Option<std::time::Duration>) -> Result<
     // from subsequent openers, even if we held it during removal.
     for p in read_dir_paths(&store.root.join("incr"))? {
         if p.is_dir() && stale_incremental(&p) {
-            let lock = open_incremental_lock(&p)?;
+            let lock = match open_incremental_lock(&p) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    eprintln!("corgi warning: skipping incremental cleanup: {error:#}");
+                    continue;
+                }
+            };
             match lock.try_lock() {
                 Ok(()) => {
                     // A compiler may have refreshed the entry since the scan.
@@ -4756,8 +4762,10 @@ fn clean_trim(store: &Store, older_than: Option<std::time::Duration>) -> Result<
                 }
                 Err(fs::TryLockError::WouldBlock) => {}
                 Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("locking incremental state {}", p.display()));
+                    eprintln!(
+                        "corgi warning: could not lock {} for cleanup: {error}",
+                        p.display()
+                    );
                 }
             }
         }
@@ -4851,21 +4859,20 @@ pub(crate) fn retire_dir(store: &Store, path: &Path) -> bool {
 }
 
 fn open_incremental_lock(dir: &Path) -> Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    let path = dir.with_extension("lock");
-    let file = options.open(&path).or_else(|error| {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            return Err(error);
-        }
-        fs::create_dir_all(dir.parent().expect("incremental directory has a parent"))?;
-        options.open(&path)
-    });
-    file.with_context(|| format!("opening incremental lock for {}", dir.display()))
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.with_extension("lock"))
+        .with_context(|| format!("opening incremental lock for {}", dir.display()))
 }
 
 fn prepare_incremental_dir(dir: &Path) -> Result<fs::File> {
-    let lock = open_incremental_lock(dir)?;
+    fs::create_dir_all(dir.parent().expect("incremental directory has a parent"))?;
+    // Older collectors unlink stale lockfiles without locking. Keep refreshing
+    // the empty file's mtime on compiler opens without replacing its inode.
+    let lock = fs::File::create(dir.with_extension("lock"))
+        .with_context(|| format!("opening incremental lock for {}", dir.display()))?;
     lock.lock()
         .with_context(|| format!("locking incremental state {}", dir.display()))?;
     // Collection may have retired the directory while we waited for its lock.

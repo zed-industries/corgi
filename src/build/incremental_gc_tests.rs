@@ -18,6 +18,28 @@ fn active_incremental_state_survives_collection_without_blocking_other_units() {
 }
 
 #[test]
+fn compiler_refreshes_an_old_lock_for_legacy_collectors() {
+    let fixture = Fixture::new();
+    let dir = fixture.entry("unit");
+    let compiler = prepare_incremental_dir(&dir).unwrap();
+    assert!(compiler.metadata().unwrap().modified().unwrap() > SystemTime::now() - INCREMENTAL_TTL);
+}
+
+#[test]
+fn inaccessible_lock_protects_only_its_own_entry() {
+    let fixture = Fixture::new();
+    let blocked = fixture.entry("blocked");
+    let lock = blocked.with_extension("lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    let stale = fixture.entry("stale");
+
+    assert_eq!(clean_trim(&fixture.store, None).unwrap().1, 1);
+    assert!(blocked.join("session").exists());
+    assert!(!stale.exists());
+}
+
+#[test]
 fn stale_state_is_retired_but_fresh_state_and_lockfiles_remain() {
     let fixture = Fixture::new();
     let stale = fixture.entry("stale");
