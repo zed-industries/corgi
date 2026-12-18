@@ -4427,6 +4427,9 @@ const INCREMENTAL_TTL: std::time::Duration = std::time::Duration::from_secs(24 *
 const READ_SET_MANIFEST_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 #[cfg(test)]
+mod incremental_gc_tests;
+
+#[cfg(test)]
 mod retention_tests {
     use super::*;
     use crate::store::RetentionClass;
@@ -4738,13 +4741,25 @@ fn clean_trim(store: &Store, older_than: Option<std::time::Duration>) -> Result<
     // incr/: dev-loop incremental state — fat and rebuildable, so retain
     // it for one day by default, unless an explicit age overrides retention.
     // It is judged by dir mtime (rustc session writes refresh it on use).
+    // Lockfiles must remain named even after retirement: a process may have
+    // opened one before taking its lock. Unlinking it would split that lock
+    // from subsequent openers, even if we held it during removal.
     for p in read_dir_paths(&store.root.join("incr"))? {
-        if p.is_dir() {
-            if stale_incremental(&p) && retire_dir(store, &p) {
-                dirs += 1;
+        if p.is_dir() && stale_incremental(&p) {
+            let lock = open_incremental_lock(&p)?;
+            match lock.try_lock() {
+                Ok(()) => {
+                    // A compiler may have refreshed the entry since the scan.
+                    if stale_incremental(&p) && retire_dir(store, &p) {
+                        dirs += 1;
+                    }
+                }
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("locking incremental state {}", p.display()));
+                }
             }
-        } else if stale_incremental(&p) && fs::remove_file(&p).is_ok() {
-            files += 1;
         }
     }
     // cargo-home/: dependency sources are re-fetchable. Registry
@@ -4833,6 +4848,29 @@ pub(crate) fn retire_dir(store: &Store, path: &Path) -> bool {
     }
     fs::remove_dir_all(&retired).ok();
     true
+}
+
+fn open_incremental_lock(dir: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    let path = dir.with_extension("lock");
+    let file = options.open(&path).or_else(|error| {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error);
+        }
+        fs::create_dir_all(dir.parent().expect("incremental directory has a parent"))?;
+        options.open(&path)
+    });
+    file.with_context(|| format!("opening incremental lock for {}", dir.display()))
+}
+
+fn prepare_incremental_dir(dir: &Path) -> Result<fs::File> {
+    let lock = open_incremental_lock(dir)?;
+    lock.lock()
+        .with_context(|| format!("locking incremental state {}", dir.display()))?;
+    // Collection may have retired the directory while we waited for its lock.
+    fs::create_dir_all(dir)?;
+    Ok(lock)
 }
 
 fn read_dir_paths(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -12597,15 +12635,7 @@ fn compile(
             .as_bytes(),
         );
         let dir = ctx.store.root.join("incr").join(&identity[..16]);
-        fs::create_dir_all(&dir)?;
-        let lock = fs::File::create(
-            ctx.store
-                .root
-                .join("incr")
-                .join(format!("{}.lock", &identity[..16])),
-        )?;
-        lock.lock()
-            .with_context(|| format!("locking incremental state for {crate_name}"))?;
+        let lock = prepare_incremental_dir(&dir)?;
         // Reclaim the artifacts an older corgi emitted beside the session
         // state, back when this directory doubled as an output directory.
         fs::remove_dir_all(dir.join("out")).ok();
