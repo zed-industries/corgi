@@ -13064,6 +13064,9 @@ fn compile(
             || name.ends_with(".dylib")
             || name.ends_with(".so")
             || name.ends_with(".dll");
+        if incr_action && debug_directory.is_some() && is_debug_object(&name) {
+            crate::store::detach_incremental_object(&p)?;
+        }
         phases.ingest_bytes += fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
         // Location-leak tripwire: artifacts must be location-free to be
         // shared across checkouts. Any channel that bakes the workspace
