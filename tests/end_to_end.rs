@@ -5490,6 +5490,27 @@ fn build_script_archives_restore_only_for_executing_consumers() {
         "relinking restored an OUT_DIR whose consuming crate stayed cached"
     );
 
+    // A dependent build script can read generated files via DEP_* even
+    // when the producer's Rust library stays cached.
+    let consumer = report_unit(
+        &initial_report,
+        "demand-driven-root-hit",
+        "run_build_script",
+    );
+    fs::remove_file(action_path(&root_key)).unwrap();
+    fs::remove_file(action_path(consumer["key"]["hash"].as_str().unwrap())).unwrap();
+    let rerun = invoke_corgi_with_store(&workspace, "build", [], &store);
+    assert_success(
+        &rerun,
+        "read a cached dependency's generated source via DEP_*",
+    );
+    let report = report_for_workspace(&store, &workspace);
+    assert_eq!(
+        report_unit(&report, "generated-dependency", "run_build_script")["cache"]["result"],
+        "hit"
+    );
+    fs::remove_dir_all(store.join("outdirs").join(&build_script_key)).unwrap();
+
     // Rebuilding the package that includes generated source does require its
     // OUT_DIR. The cached build-script result restores it from zstd without
     // rerunning the script.

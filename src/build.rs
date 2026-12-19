@@ -8670,7 +8670,13 @@ impl Ctx {
         Ok(())
     }
 
-    fn materialize_out_dir(&self, key: &str, archive: &OutDirArchive) -> Result<()> {
+    fn materialize_out_dir(&self, producer: &UnitResult) -> Result<()> {
+        let key = &producer.action.key;
+        let archive = producer
+            .res
+            .out_dir
+            .as_ref()
+            .context("build script OUT_DIR archive missing")?;
         let parent = self.store.root.join("outdirs").join(key);
         let sentinel = parent.join(".ok");
         if fs::read_to_string(&sentinel)
@@ -12516,12 +12522,7 @@ fn compile(
             }
         } else if matches!(d.role, DependencyRole::BuildScriptOutput) {
             let r = results[d.unit].get().context("dependency result missing")?;
-            let archive = r
-                .res
-                .out_dir
-                .as_ref()
-                .context("build script OUT_DIR archive missing")?;
-            ctx.materialize_out_dir(&r.action.key, archive)?;
+            ctx.materialize_out_dir(r)?;
             if let Some(b) = &r.res.bs {
                 bs = b;
                 out_key = r.action.key.clone();
@@ -12554,12 +12555,7 @@ fn compile(
             if let Some(r) = results[i].get() {
                 if let Some(b) = &r.res.bs {
                     if !b.link_search.is_empty() {
-                        let archive = r
-                            .res
-                            .out_dir
-                            .as_ref()
-                            .context("native build script OUT_DIR archive missing")?;
-                        ctx.materialize_out_dir(&r.action.key, archive)?;
+                        ctx.materialize_out_dir(r)?;
                     }
                     for s in &b.link_search {
                         if !link_search.contains(s) {
@@ -13425,6 +13421,11 @@ fn run_build_script(
             DependencyRole::BuildScriptMetadata => {
                 let dpkg = &ctx.meta.packages[ctx.units[d.unit].pkg];
                 if let (Some(links), Some(b)) = (&dpkg.links, &r.res.bs) {
+                    // DEP_* values can point into a cached producer's OUT_DIR
+                    // even when its own library never needs to compile.
+                    if !b.metadata.is_empty() {
+                        ctx.materialize_out_dir(r)?;
+                    }
                     let l = links.to_uppercase().replace('-', "_");
                     for (k, v) in &b.metadata {
                         dep_env.push((

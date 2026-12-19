@@ -4,6 +4,7 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    println!("cargo:include={}", out_dir.display());
     fs::write(
         out_dir.join("generated.rs"),
         r#"
