@@ -12,7 +12,7 @@ fn active_incremental_state_survives_collection_without_blocking_other_units() {
     assert!(active.join("session").exists());
     assert!(active.with_extension("lock").exists());
     assert!(!stale.exists());
-    drop(compiler);
+    compiler.unlock().unwrap();
     assert_eq!(clean_trim(&fixture.store, None).unwrap().1, 1);
     assert!(!active.exists());
 }
@@ -80,14 +80,14 @@ fn collection_preserves_lock_identity_for_preopened_handles() {
         waiter.try_lock(),
         Err(fs::TryLockError::WouldBlock)
     ));
-    drop(compiler);
+    compiler.unlock().unwrap();
     waiter.try_lock().unwrap();
     let newcomer = open_incremental_lock(&dir).unwrap();
     assert!(matches!(
         newcomer.try_lock(),
         Err(fs::TryLockError::WouldBlock)
     ));
-    drop(waiter);
+    waiter.unlock().unwrap();
     newcomer.try_lock().unwrap();
 }
 
@@ -121,6 +121,9 @@ impl Fixture {
             .set_modified(UNIX_EPOCH)
             .unwrap();
         lock.set_modified(UNIX_EPOCH).unwrap();
+        // A fork in a parallel test may hold a duplicate until exec. Closing
+        // our descriptor alone would leave the fixture transiently locked.
+        lock.unlock().unwrap();
         dir
     }
 }
