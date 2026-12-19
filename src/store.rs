@@ -1666,6 +1666,22 @@ mod manifest_publication_tests {
     }
 }
 
+/// rustc hard-links reused objects into its output directory. Debug exports
+/// become read-only, but rustc needs its incremental copy to stay writable.
+pub(crate) fn detach_incremental_object(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fs::metadata(path)?.nlink() > 1 {
+            // A new destination lets APFS clone the object without copying its data.
+            let copy = path.with_extension("corgi-detached");
+            fs::copy(path, &copy).with_context(|| format!("detaching {}", path.display()))?;
+            fs::rename(&copy, path).with_context(|| format!("replacing {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod debug_export_tests {
     use super::{sha256_hex, DebugManifest, Store, StoreLimits, DEBUG_MARKER};
@@ -1682,7 +1698,12 @@ mod debug_export_tests {
 
         let (store, root) = test_store();
         let binary_hash = add_blob(&store, b"binary");
-        let object_hash = add_blob(&store, b"object");
+        let incremental = root.join("session.o");
+        let output = root.join("object.o");
+        fs::write(&incremental, b"object").unwrap();
+        fs::hard_link(&incremental, &output).unwrap();
+        super::detach_incremental_object(&output).unwrap();
+        let (object_hash, _) = store.insert_file_scan(&output, b"needle").unwrap();
         let destination = root.join("bin/program");
         store
             .export_with_debug(
@@ -1697,6 +1718,9 @@ mod debug_export_tests {
         let exported =
             fs::metadata(Store::debug_dir(&destination).unwrap().join("object.o")).unwrap();
         assert_eq!(source.ino(), exported.ino());
+        let session = fs::metadata(&incremental).unwrap();
+        assert_ne!(session.ino(), exported.ino());
+        assert!(!session.permissions().readonly());
         assert!(source.permissions().readonly());
         assert!(exported.permissions().readonly());
         // Root bypasses Unix permission bits, unlike a normal developer process.
