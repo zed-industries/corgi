@@ -12643,17 +12643,27 @@ fn compile(
         );
         let dir = ctx.store.root.join("incr").join(&identity[..16]);
         let lock = prepare_incremental_dir(&dir)?;
-        // Reclaim the artifacts an older corgi emitted beside the session
-        // state, back when this directory doubled as an output directory.
-        fs::remove_dir_all(dir.join("out")).ok();
         incr_lock = Some(lock);
         Some(dir)
     } else {
         None
     };
+    // rustc records --out-dir in its incremental dependency graph. A fresh
+    // path per invocation forces codegen even for unchanged units. The unit
+    // lock covers staging and cleanup, including interrupted previous builds.
+    let stage_root = if let Some(dir) = &incr_dir {
+        let stage = dir.join("out");
+        if let Err(error) = fs::remove_dir_all(&stage) {
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(error).with_context(|| format!("clearing {}", stage.display()));
+            }
+        }
+        stage
+    } else {
+        ctx.store.tmp_path("rustc")
+    };
     // The linker strips only the staging prefix. The remaining path is
     // known before compilation, unlike the eventual dep-info action key.
-    let stage_root = ctx.store.tmp_path("rustc");
     let outdir = debug_directory.as_ref().map_or_else(
         || stage_root.clone(),
         |directory| stage_root.join(directory),
@@ -12919,7 +12929,7 @@ fn compile(
             pkg.version
         ));
     }
-    // CodeView records the full object path inside each rlib. Keep the random
+    // CodeView records the full object path inside each rlib. Keep the
     // staging directory out of both the artifact and its cache key. The last
     // matching prefix wins, even when the store is inside the workspace.
     if let Some(directory) = &spec.codeview_object_directory {

@@ -1424,7 +1424,7 @@ fn incremental_mode_separates_action_and_compiler_identities() {
         let mut command = corgi_command();
         command
             .current_dir(&workspace)
-            .args(["check", "--package", "app"])
+            .args(["check", "--package", "app", "--verbose"])
             .env("CORGI_STORE", &store)
             .env_remove("CARGO_INCREMENTAL")
             .env("CI", "true")
@@ -1497,6 +1497,24 @@ fn incremental_mode_separates_action_and_compiler_identities() {
     assert_eq!(edited_unit["cache"]["result"], "miss");
     assert_ne!(edited_unit["key"]["hash"], incremental_unit["key"]["hash"]);
     assert_eq!(edited_unit["outputs"][0]["name"], expected_output);
+
+    // rustc tracks the output directory as well as the artifact suffix.
+    let app_out_dir = |output: &Output| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let invocation = stderr
+            .lines()
+            .find(|line| line.contains("\"--crate-name\" \"app\""))
+            .expect("verbose app compiler invocation");
+        invocation
+            .split_once("\"--out-dir\" \"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(app_out_dir(&incremental), app_out_dir(&edited));
 }
 
 #[test]
