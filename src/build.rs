@@ -685,8 +685,7 @@ pub struct Ctx {
     clippy_args: Vec<String>,
     clippy_conf_dir: PathBuf,
     clippy_conf: Option<PathBuf>,
-    /// Path of the cross target's std lib dir (immutable tools/
-    /// entry); handed to rustc as a bare `-L`.
+    /// Prebuilt target libraries for rustc probes and non-build-std compiles.
     target_std_libdir: Option<String>,
     cfg_env_target: Vec<(String, String)>,
     /// Resolved rustflags for target-platform units.
@@ -5532,6 +5531,8 @@ fn ensure_rustfmt_lib_link(dir: &Path, channel: &str, triple: &str) -> Result<()
     }
 }
 
+const WASM_TARGET: &str = "wasm32-unknown-unknown";
+
 /// Install rust-std for a cross target as its OWN immutable tools/ entry
 /// (never mutating the toolchain dir). Compiles reach it via a bare `-L`:
 /// rustc's crate loader resolves sysroot crates (std, core, ...) from -L
@@ -6003,6 +6004,10 @@ pub fn fetch(store: Store, dir: &Path) -> Result<()> {
         build_std,
         &project.cargo_config.env,
     )?;
+    // Fetch has no target argument. Keep offline Wasm build-std probes usable.
+    if build_std && toolchain.source == ToolchainSource::Managed {
+        ensure_target_std(&store, &toolchain.channel, WASM_TARGET)?;
+    }
     if (toolchain.source, host_platform) == (ToolchainSource::Managed, HostPlatform::Darwin) {
         let (llvm_tools, _) = setup_llvm_tools(&store, &host)?;
         setup_darwin_runtimes(
@@ -6404,7 +6409,10 @@ fn build_inner(
     let cfg_env = cargo_cfg_env(&cfg_out);
     let mut target_std_libdir: Option<String> = None;
     if let Some(t) = &target {
-        if t != &host_guess && !build_std {
+        // Build scripts like anyhow's probe rustc before the rebuilt std exists.
+        // Don't require a distributed std for arbitrary build-std targets.
+        let wasm_probes = t == WASM_TARGET && supplied_rust.is_none();
+        if t != &host_guess && (!build_std || wasm_probes) {
             let directory = if let Some(rust) = &supplied_rust {
                 rust.standard_library(t)?
             } else {
@@ -12743,13 +12751,11 @@ fn compile(
         cmd.env("OUT_DIR", ctx.out_dir(&out_key));
     }
 
-    let target_sysroot = (!unit.host && !ctx.build_std)
-        .then(|| {
-            ctx.target_std_libdir
-                .as_deref()
-                .and_then(|path| Path::new(path).ancestors().nth(4))
-        })
-        .flatten();
+    let target_libdir = ctx
+        .target_std_libdir
+        .as_deref()
+        .filter(|_| !unit.host && !ctx.build_std);
+    let target_sysroot = target_libdir.and_then(|path| Path::new(path).ancestors().nth(4));
     cmd.arg("--sysroot")
         .arg(target_sysroot.unwrap_or_else(|| Path::new(&ctx.sysroot)));
     cmd.arg("--crate-name").arg(crate_name);
@@ -12787,7 +12793,7 @@ fn compile(
             if let Some(zig) = ctx.zig.as_ref().filter(|zig| zig.use_zig_as_rust_linker) {
                 cmd.arg("-C").arg(format!("linker={}", zig.cc.display()));
             }
-            if let Some(libdir) = &ctx.target_std_libdir {
+            if let Some(libdir) = target_libdir {
                 cmd.arg("-L").arg(libdir);
             }
         }
@@ -13338,17 +13344,19 @@ fn build_script_environment<'a>(
             env.push((name.to_string(), cmake_toolchain.clone()));
         }
     }
-    // Cargo hands build scripts the rustflags of the unit they configure,
-    // joined with the 0x1f separator.
-    env.push((
-        "CARGO_ENCODED_RUSTFLAGS".into(),
-        (if unit.host {
-            &ctx.host_rustflags
-        } else {
-            &ctx.target_rustflags
-        })
-        .join("\x1f"),
-    ));
+    let mut flags = if unit.host {
+        ctx.host_rustflags.clone()
+    } else {
+        ctx.target_rustflags.clone()
+    };
+    // The managed compiler's own sysroot only contains host libraries. Pass
+    // the separate target library path through the flags used by probes.
+    if !unit.host && ctx.toolchain.supplied().is_none() {
+        if let Some(libdir) = &ctx.target_std_libdir {
+            flags.push(format!("-L{libdir}"));
+        }
+    }
+    env.push(("CARGO_ENCODED_RUSTFLAGS".into(), flags.join("\x1f")));
     if let Some(links) = &pkg.links {
         env.push(("CARGO_MANIFEST_LINKS".into(), links.clone()));
     }

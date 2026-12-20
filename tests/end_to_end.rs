@@ -1216,6 +1216,28 @@ fn build_std_compiles_and_exports_a_wasm_library() {
         "#[unsafe(no_mangle)]\npub extern \"C\" fn answer() -> u32 { 42 }\n",
     )
     .unwrap();
+    // Like anyhow, probe a target API with rustc before the rebuilt std is available.
+    fs::write(
+        workspace.join("build.rs"),
+        r#"
+fn main() {
+    use std::{env, fs, path::PathBuf, process::Command};
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("probe");
+    fs::create_dir(&out).unwrap();
+    let source = out.join("probe.rs");
+    fs::write(&source, "pub fn probe() { let _ = std::backtrace::Backtrace::disabled(); }").unwrap();
+    let flags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap();
+    let status = Command::new(env::var_os("RUSTC").unwrap())
+        .arg("--target").arg(env::var_os("TARGET").unwrap())
+        .args(["--crate-type=lib", "--emit=metadata", "--out-dir"]).arg(&out)
+        .args(flags.split('\x1f')).arg(source)
+        .status().unwrap();
+    fs::remove_dir_all(out).unwrap();
+    assert!(status.success(), "target std unavailable to build script");
+}
+"#,
+    )
+    .unwrap();
 
     let output = invoke_corgi(
         &workspace,
