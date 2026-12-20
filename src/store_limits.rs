@@ -153,14 +153,21 @@ pub fn enforce(store: &Store) -> Result<()> {
 fn enforce_at(store: &Store, now: SystemTime) -> Result<Trimmed> {
     let limits = store.limits();
     let mut trimmed = Trimmed::default();
+    if limits.is_unlimited() {
+        return Ok(trimmed);
+    }
+    let experiments = store.experiment_stores()?;
     if let Some(ttl) = limits.oversized_executable_ttl {
         let cutoff = now
             .checked_sub(ttl)
             .context("oversized executable TTL is too large to calculate a cutoff")?;
         expire_oversized_executables(store, cutoff, &mut trimmed)?;
+        for experiment in &experiments {
+            expire_oversized_executables(experiment, cutoff, &mut trimmed)?;
+        }
     }
     if let Some(max_bytes) = limits.max_bytes {
-        cap_store_size(store, max_bytes, &mut trimmed)?;
+        cap_store_size(store, &experiments, max_bytes, &mut trimmed)?;
     }
     Ok(trimmed)
 }
@@ -306,22 +313,32 @@ fn expire_oversized_executables(
 /// with all its links at once, and only when every link is in `cache/` or the
 /// pools: one still linked from `bins/` or a `target/` directory is in use, and
 /// deleting it would free nothing.
-fn cap_store_size(store: &Store, max_bytes: u64, trimmed: &mut Trimmed) -> Result<()> {
+fn cap_store_size(
+    store: &Store,
+    experiments: &[Store],
+    max_bytes: u64,
+    trimmed: &mut Trimmed,
+) -> Result<()> {
     let mut usage = disk_usage(&store.root);
     if usage <= max_bytes {
         return Ok(());
     }
     let target = max_bytes / 100 * TRIM_TARGET_PERCENT;
-    let mut files: Vec<_> = index_linked_files(store)?
-        .into_values()
-        .filter(LinkedFile::is_evictable)
-        .collect();
-    files.sort_by(|left, right| {
+    let mut files = Vec::new();
+    for owner in std::iter::once(store).chain(experiments) {
+        files.extend(
+            index_linked_files(owner)?
+                .into_values()
+                .filter(LinkedFile::is_evictable)
+                .map(|file| (owner, file)),
+        );
+    }
+    files.sort_by(|(_, left), (_, right)| {
         left.modified
             .cmp(&right.modified)
             .then_with(|| left.paths.cmp(&right.paths))
     });
-    for file in files {
+    for (owner, file) in files {
         if usage <= target {
             break;
         }
@@ -333,7 +350,7 @@ fn cap_store_size(store: &Store, max_bytes: u64, trimmed: &mut Trimmed) -> Resul
         trimmed.freed_bytes += file.len;
         for path in &file.paths {
             if let Some(name) = path.file_name() {
-                remove_if_present(&store.root.join("ephemeral").join(name))?;
+                remove_if_present(&owner.root.join("ephemeral").join(name))?;
             }
         }
     }
@@ -452,6 +469,23 @@ mod tests {
             },
             "with the bundle and pool link gone too, the space is freed"
         );
+    }
+
+    #[test]
+    fn experiments_share_the_store_size_budget() {
+        let fixture = Fixture::new(StoreLimits {
+            oversized_executable_ttl: None,
+            max_bytes: Some(1000),
+        });
+        let normal = fixture.blob('a', 600, None);
+        let experiment = Store::new(fixture.store.root.join("experiments/old")).unwrap();
+        let old = experiment.cache_path(&"b".repeat(64));
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, [0; 600]).unwrap();
+        fixture.age(&old, 300);
+        enforce_at(&fixture.store, SystemTime::now()).unwrap();
+        assert!(!old.exists());
+        assert!(normal.exists());
     }
 
     #[test]

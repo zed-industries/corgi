@@ -1,4 +1,4 @@
-//! Opt-in Ohm toolchain and local Linux relink experiment.
+//! Opt-in Ohm toolchain and local relink experiment.
 
 use super::*;
 
@@ -16,7 +16,7 @@ pub(super) fn checksum(host: &str) -> Result<&'static str> {
     }
 }
 
-pub(super) fn validate(opts: &BuildOpts, host: &str) -> Result<()> {
+pub(super) fn validate(opts: &BuildOpts, host: &str, dir: &Path) -> Result<()> {
     checksum(host)?;
     anyhow::ensure!(
         !opts.release && opts.profile.is_none() && matches!(opts.mode, Mode::Build | Mode::Run | Mode::Check | Mode::Test),
@@ -34,6 +34,14 @@ pub(super) fn validate(opts: &BuildOpts, host: &str) -> Result<()> {
         ToolchainSource::for_build()? == ToolchainSource::Managed,
         "experimental Ohm cannot be combined with supplied toolchain overrides"
     );
+    // Environment defaults can fall back only before selecting the store.
+    // The explicit flag is checked during normal project discovery.
+    if opts.ohm_from_env {
+        anyhow::ensure!(
+            !CargoProject::discover(&dunce::canonicalize(dir)?)?.build_std(),
+            "experimental Ohm does not support build-std"
+        );
+    }
     Ok(())
 }
 
@@ -41,12 +49,14 @@ pub(super) fn provision(store: &Store, host: &str) -> Result<SelectedToolchain> 
     let digest = checksum(host)?;
     let name = format!("{VERSION}-{host}");
     let dest = store.root.join("tools").join(format!("{name}-{digest}"));
-    let ready = || {
-        dest.join("bin/rustc").is_file()
-            && dest.join("bin/cargo").is_file()
-            && dest.join(format!("lib/rustlib/{host}/lib")).is_dir()
+    let ready = |root: &Path| {
+        let sysroot = root.join("lib/rustlib").join(host);
+        root.join("bin/rustc").is_file()
+            && root.join("bin/cargo").is_file()
+            && sysroot.join("lib").is_dir()
+            && (!host.ends_with("-apple-darwin") || sysroot.join("bin/gcc-ld/ld64.lld").is_file())
     };
-    if !ready() {
+    if !ready(&dest) {
         status!("Installing", "{name}");
         let work = store.tmp_path("ohm");
         let _cleanup = compiler_race::Staging(vec![work.clone()]);
@@ -72,14 +82,15 @@ pub(super) fn provision(store: &Store, host: &str) -> Result<SelectedToolchain> 
             .status()
             .context("unpacking Ohm")?;
         anyhow::ensure!(status.success(), "unpacking {name} failed: {status}");
-        ensure_linker_runtime(&install, host)?;
+        anyhow::ensure!(ready(&install), "incomplete Ohm release: {name}");
         fs::create_dir_all(dest.parent().unwrap())?;
         if let Err(error) = fs::rename(&install, &dest) {
-            if !ready() {
+            if !ready(&dest) {
                 return Err(error).context("publishing Ohm toolchain");
             }
         }
     }
+    ensure_linker_runtime(&dest, host)?;
     touch_tool_marker(&dest);
     Ok(SelectedToolchain {
         source: ToolchainSource::Managed,
@@ -115,13 +126,18 @@ pub(super) fn add_flags(
             ]
             .map(String::from),
         );
-        if cfg!(target_os = "linux")
-            && matches!(mode, Mode::Build | Mode::Run)
+        if matches!(mode, Mode::Build | Mode::Run)
             && (unit_pipelined(unit) || matches!(unit.kind, Kind::Bin))
         {
             flags.extend(["-Zpublic-api-hash", "-Zohm-check-relink-inputs"].map(String::from));
         }
     }
+}
+
+// A compiler request to recheck native links must survive depfile normalization:
+// neither this unit nor its consumers may cut off the dependency change.
+pub(super) fn requires_recheck(info: &str) -> bool {
+    info.contains("/dev/null/ohm-")
 }
 
 // Ohm appends a synthetic prerequisite to the artifact rules, but never to
@@ -197,6 +213,34 @@ pub(super) fn record_interface(
     Ok(())
 }
 
+/// Library metadata can already have reached other workers when a consumer
+/// fails. Drain the first schedule and retry once with fresh dependency events.
+pub(super) fn schedule_local(
+    ctx: &mut Ctx,
+    results: &mut [OnceLock<UnitResult>],
+) -> Result<ScheduleSummary> {
+    let error = match schedule(ctx, results, None) {
+        Ok(summary) => return Ok(summary),
+        Err(error) => error,
+    };
+    let reused = |slot: &OnceLock<UnitResult>| slot.get().is_some_and(|r| r.res.ohm_reused);
+    if !ctx.ohm_relink_attempted.load(Ordering::Relaxed) && !results.iter().any(reused) {
+        return Err(error);
+    }
+    status!("Retrying", "Ohm build without reuse after: {error:#}");
+    ctx.ohm_retry = true;
+    for (index, slot) in results.iter_mut().enumerate() {
+        if reused(slot) {
+            ctx.action_plans[index].cache_policy = CachePolicy::Refresh;
+        }
+        ctx.cancelled_actions[index].store(false, Ordering::Relaxed);
+        slot.take();
+    }
+    ctx.report.update(|report| report.units.clear());
+    register_report_units(ctx);
+    schedule(ctx, results, None).context("recompiling after failed Ohm reuse")
+}
+
 pub(super) struct Session {
     pub dependencies: PathBuf,
     saved: PathBuf,
@@ -215,18 +259,27 @@ impl Session {
         metas: &[OnceLock<MetaOut>],
         externs: &mut [(String, PathBuf)],
         incremental: &Path,
-        scratch: &Path,
+        staging: &mut compiler_race::Staging,
         dep_file: &Path,
     ) -> Result<Self> {
         let link = matches!(ctx.units[index].kind, Kind::Bin);
         // The global pools can contain several private implementations with
         // the same public hash. Expose exactly this build's transitive inputs
         // at stable paths: the serialized link plan names the paths verbatim.
-        let dependencies = scratch.join("ohm-deps");
+        // The incremental lock protects this stable name. Keep CAS hard links
+        // outside both compiler-writable roots (incremental state and TMPDIR).
+        let dependencies = ctx.store.root.join("tmp").join(format!(
+            "ohm-deps-{}",
+            incremental
+                .file_name()
+                .context("missing incremental id")?
+                .to_string_lossy()
+        ));
         if dependencies.exists() {
             fs::remove_dir_all(&dependencies)?;
         }
         fs::create_dir(&dependencies)?;
+        staging.0.push(dependencies.clone());
         let mut keys = BTreeMap::new();
         let mut seen = HashSet::new();
         let mut stack = vec![index];
@@ -336,6 +389,9 @@ impl Session {
             link,
             reuse: false,
         };
+        if ctx.ohm_retry && session.saved.exists() {
+            fs::remove_dir_all(&session.saved)?;
+        }
         if !link {
             return Ok(session);
         }
@@ -344,6 +400,7 @@ impl Session {
         if let Ok(previous) = fs::read_to_string(&state) {
             if session.valid(&previous) {
                 fs::copy(contents.join("input.d"), dep_file)?;
+                ctx.ohm_relink_attempted.store(true, Ordering::Relaxed);
                 session.reuse = true;
                 status!(
                     "Relinking",
@@ -368,6 +425,7 @@ impl Session {
         self.proof == key
             && plan.join("input.rlink").is_file()
             && plan.join("input.d").is_file()
+            && plan.join("stderr").is_file()
             && crate::store::hash_dir(&plan).is_ok_and(|actual| actual == hash)
     }
 
@@ -384,25 +442,27 @@ impl Session {
         }
     }
 
-    pub fn finish(&self, dep_file: &Path) -> Result<()> {
+    pub fn finish(&self, dep_file: &Path, stderr: &mut String) -> Result<()> {
         if !self.link {
             return Ok(());
         }
         let proof = &self.proof;
         let rlink = dep_file.with_extension("rlink");
+        let plan = self.saved.join("plan");
         if self.reuse {
+            stderr.insert_str(0, &fs::read_to_string(plan.join("stderr"))?);
             if rlink.exists() {
                 fs::remove_file(rlink)?;
             }
             return Ok(());
         }
-        let plan = self.saved.join("plan");
         fs::rename(rlink, plan.join("input.rlink"))?;
         let info = fs::read_to_string(dep_file)?;
-        if info.contains("/dev/null/ohm-") {
+        if requires_recheck(&info) {
             return Ok(());
         }
         fs::write(plan.join("input.d"), info)?;
+        fs::write(plan.join("stderr"), stderr.as_bytes())?;
         let hash = crate::store::hash_dir(&plan)?;
         fs::write(self.saved.join("manifest"), format!("{proof}\n{hash}"))?;
         Ok(())
@@ -427,7 +487,10 @@ impl Session {
         else {
             return Ok(None);
         };
-        if previous != self.proof || key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit())
+        if requires_recheck(&info)
+            || previous != self.proof
+            || key.len() != 64
+            || !key.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Ok(None);
         }
@@ -449,6 +512,12 @@ impl Session {
     pub fn remember_library(&self, dep_file: &Path, key: &str) -> Result<()> {
         if !self.link {
             let info = fs::read_to_string(dep_file)?;
+            if requires_recheck(&info) {
+                if self.saved.exists() {
+                    fs::remove_dir_all(&self.saved)?;
+                }
+                return Ok(());
+            }
             fs::create_dir_all(&self.saved)?;
             fs::write(
                 self.saved.join("library.json"),
@@ -473,7 +542,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_host_libraries_use_interface_hashes_only_for_incremental_linux_builds() {
+    fn native_host_libraries_use_interface_hashes_only_for_incremental_builds() {
         let package: Package = serde_json::from_value(serde_json::json!({
             "name": "leaf", "id": "leaf", "version": "0.1.0", "manifest_path": "Cargo.toml",
             "edition": "2024", "targets": [{"name":"leaf", "kind":["lib"], "crate_types":["lib"],
@@ -496,8 +565,8 @@ mod tests {
             },
         };
         for (mode, no_incremental, relink) in [
-            (Mode::Build, false, cfg!(target_os = "linux")),
-            (Mode::Run, false, cfg!(target_os = "linux")),
+            (Mode::Build, false, true),
+            (Mode::Run, false, true),
             (Mode::Build, true, false),
             (Mode::Check, false, false),
             (Mode::Test, false, false),
@@ -530,12 +599,39 @@ mod tests {
     }
 
     #[test]
+    fn native_recheck_retires_a_previously_reusable_library() {
+        let saved = std::env::temp_dir().join(format!("ohm-library-{}", std::process::id()));
+        let _cleanup = compiler_race::Staging(vec![saved.clone()]);
+        let session = Session {
+            dependencies: saved.join("deps"),
+            saved: saved.join("state"),
+            proof: "current".into(),
+            link: false,
+            reuse: false,
+        };
+        fs::create_dir_all(&saved).unwrap();
+        let dep = saved.join("lib.d");
+        let record = session.saved.join("library.json");
+        fs::write(&dep, "lib.rmeta: lib.rs\n").unwrap();
+        session.remember_library(&dep, "key").unwrap();
+        assert!(record.exists());
+        fs::write(
+            &dep,
+            "lib.rmeta: lib.rs /dev/null/ohm-recheck-dependent-links\n",
+        )
+        .unwrap();
+        session.remember_library(&dep, "key").unwrap();
+        assert!(!record.exists());
+    }
+
+    #[test]
     fn relink_requires_exact_objects_and_inputs() {
         let saved = std::env::temp_dir().join(format!("ohm-plan-{}", std::process::id()));
         let _cleanup = compiler_race::Staging(vec![saved.clone()]);
         let plan = saved.join("plan");
         fs::create_dir_all(plan.join("objects")).unwrap();
         fs::write(plan.join("input.d"), b"app: app.rs").unwrap();
+        fs::write(plan.join("stderr"), b"").unwrap();
         fs::write(plan.join("input.rlink"), b"plan").unwrap();
         let object = plan.join("objects/app.o");
         fs::write(&object, b"object").unwrap();

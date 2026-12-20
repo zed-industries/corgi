@@ -1456,8 +1456,7 @@ fn experimental_ohm_is_opt_in_and_cannot_publish() {
         );
     }
     let output = corgi_command()
-        .args(["run", "--release"])
-        .env("CORGI_EXPERIMENTAL_OHM", "true")
+        .args(["run", "--release", "--experimental-ohm"])
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1466,6 +1465,125 @@ fn experimental_ohm_is_opt_in_and_cannot_publish() {
         stderr.contains("experimental Ohm is limited") || stderr.contains("no ohm-"),
         "{stderr}"
     );
+    let directory = TestDirectory::new("ohm-disabled");
+    for value in [None, Some("false"), Some("true")] {
+        let mut command = corgi_command();
+        command
+            .current_dir(&directory.path)
+            .env_remove("CORGI_EXPERIMENTAL_OHM")
+            .env("CORGI_STORE", directory.fallback_store_path());
+        if let Some(value) = value {
+            command.env("CORGI_EXPERIMENTAL_OHM", value);
+        }
+        let output = command.args(["build", "--release"]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("Cargo.toml"), "{stderr}");
+        assert_eq!(
+            stderr.contains("ignoring CORGI_EXPERIMENTAL_OHM"),
+            value == Some("true"),
+            "{stderr}"
+        );
+        assert!(!directory.fallback_store_path().join("experiments").exists());
+    }
+}
+
+// Opt in with `corgi test --test end_to_end experimental_ohm_relinks -- --ignored`.
+#[test]
+#[ignore = "downloads and runs the experimental Ohm distribution"]
+fn experimental_ohm_relinks_and_recovers() {
+    let directory = TestDirectory::new("ohm-relink");
+    let workspace = directory.path.join("workspace");
+    let store = shared_store(&directory);
+    write_read_set_workspace(&workspace);
+    let leaf = workspace.join("lib_a/src/lib.rs");
+    let main = workspace.join("app/src/main.rs");
+    let run = |expected: u32| {
+        let output = invoke_corgi_with_store(
+            &workspace,
+            "run",
+            ["--experimental-ohm", "-p", "app"],
+            &store,
+        );
+        assert_success(&output, "corgi run --experimental-ohm");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            expected.to_string()
+        );
+        String::from_utf8(output.stderr).unwrap()
+    };
+    // Unique source prevents a shared fixture store from satisfying the cold build.
+    let edit = |signature: &str, value: u32| {
+        fs::write(
+            &leaf,
+            format!(
+                "{signature} {{ let _ = {:?}; {value} }}\n",
+                directory.path.file_name().unwrap()
+            ),
+        )
+        .unwrap();
+    };
+    fs::write(
+        workspace.join("lib_b/src/lib.rs"),
+        "fn middle_warning() {} pub fn value() -> u32 { lib_a::value() }\n",
+    )
+    .unwrap();
+    let app = "fn app_warning() {} fn main() { println!(\"{}\", app::value()); }\n";
+    fs::write(&main, app).unwrap();
+    let ordinary = "pub fn value() -> u32";
+    edit(ordinary, 1);
+    run(1);
+    edit(ordinary, 2);
+    let log = run(2);
+    for expected in [
+        "Reusing lib_b",
+        "Relinking app",
+        "middle_warning",
+        "app_warning",
+    ] {
+        assert!(log.contains(expected), "{log}");
+    }
+    let warm = run(2);
+    assert!(
+        !warm.contains("Reusing") && warm.contains("0 executed"),
+        "{warm}"
+    );
+
+    edit(ordinary, 3);
+    fs::write(&main, "compile_error!(\"consumer failed\"); fn main() {}\n").unwrap();
+    let failure = invoke_corgi_with_store(
+        &workspace,
+        "build",
+        ["--experimental-ohm", "-p", "app"],
+        &store,
+    );
+    let log = String::from_utf8_lossy(&failure.stderr);
+    assert!(
+        !failure.status.success() && log.contains("consumer failed"),
+        "{log}"
+    );
+    assert_eq!(log.matches("Retrying Ohm build").count(), 1, "{log}");
+    fs::write(&main, app).unwrap();
+    run(3);
+
+    for (signature, call) in [
+        ("#[inline] pub fn value() -> u32", "lib_a::value()"),
+        ("pub fn value<T>() -> u32", "lib_a::value::<u32>()"),
+        (
+            "pub const fn value() -> u32",
+            "{ const N: u32 = lib_a::value(); N }",
+        ),
+    ] {
+        fs::write(
+            workspace.join("lib_b/src/lib.rs"),
+            format!("pub fn value() -> u32 {{ {call} }}\n"),
+        )
+        .unwrap();
+        edit(signature, 4);
+        run(4);
+        edit(signature, 5);
+        let log = run(5);
+        assert!(log.contains("Compiled lib_b"), "{log}");
+    }
 }
 
 #[test]
