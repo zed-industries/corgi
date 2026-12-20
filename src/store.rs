@@ -402,6 +402,20 @@ impl Store {
         self.limits
     }
 
+    pub fn experiment_stores(&self) -> Result<Vec<Store>> {
+        let mut stores = Vec::new();
+        let directory = self.root.join("experiments");
+        if directory.try_exists()? && !directory.is_symlink() {
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() && entry.path().join("cache").is_dir() {
+                    stores.push(Store::new(entry.path())?);
+                }
+            }
+        }
+        Ok(stores)
+    }
+
     /// Records that a `bins/` bundle was just used.
     ///
     /// With an oversized-executable TTL the refresh is unthrottled, so a

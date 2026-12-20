@@ -65,6 +65,7 @@ fn terminal_color_policy() {
 mod cargo_messages;
 mod compiler_race;
 mod downloads;
+mod ohm;
 mod remote_cache;
 
 // Profiles come per unit from cargo's unit graph — inheritance,
@@ -209,6 +210,8 @@ struct DepDigest {
 
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct ActionResult {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ohm_reused: bool,
     #[serde(default)]
     outputs: Vec<OutputFile>,
     #[serde(default)]
@@ -606,6 +609,9 @@ impl Drop for TestCaptureFile {
 }
 
 pub struct Ctx {
+    experimental_ohm: bool,
+    ohm_relink_attempted: AtomicBool,
+    ohm_retry: bool,
     store: Store,
     verbose: bool,
     rustc: String,
@@ -4449,7 +4455,10 @@ mod retention_tests {
         let dependency = store.cache_path(&"b".repeat(64));
         let legacy = store.cache_path(&"c".repeat(64));
         let fresh = store.cache_path(&"d".repeat(64));
-        for path in [&workspace, &dependency, &legacy, &fresh] {
+        let old_experiment = Store::new(root.join("experiments/old"))
+            .unwrap()
+            .cache_path(&"e".repeat(64));
+        for path in [&workspace, &dependency, &legacy, &fresh, &old_experiment] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, b"output").unwrap();
             fs::File::open(path)
@@ -4476,6 +4485,7 @@ mod retention_tests {
         let alias = store.root.join("pool/libworkspace.rlib");
         fs::hard_link(&workspace, &alias).unwrap();
         clean_trim(&store, Some(Duration::from_secs(3 * 86400))).unwrap();
+        assert!(!old_experiment.exists());
         assert!(
             workspace.exists(),
             "explicit age overrides workspace policy"
@@ -4537,6 +4547,20 @@ fn maybe_auto_clean(store: &Store) {
 }
 
 fn clean_trim(store: &Store, older_than: Option<std::time::Duration>) -> Result<(u64, u64, u64)> {
+    let (mut files, mut dirs, mut bytes) = trim_one_store(store, older_than)?;
+    for experiment in store.experiment_stores()? {
+        let (f, d, b) = trim_one_store(&experiment, older_than)?;
+        files += f;
+        dirs += d;
+        bytes += b;
+    }
+    Ok((files, dirs, bytes))
+}
+
+fn trim_one_store(
+    store: &Store,
+    older_than: Option<std::time::Duration>,
+) -> Result<(u64, u64, u64)> {
     let now = std::time::SystemTime::now();
     let cutoff = now
         .checked_sub(older_than.unwrap_or(CACHE_TTL))
@@ -5685,6 +5709,8 @@ impl TargetSelection {
 /// Invocation options beyond the store and directory.
 #[derive(Clone)]
 pub struct BuildOpts {
+    pub experimental_ohm: bool,
+    pub ohm_from_env: bool,
     pub verbose: bool,
     pub upload_cache: bool,
     pub pending_uploads: Option<PathBuf>,
@@ -6061,6 +6087,29 @@ fn store_cargo_home(store: &Store) -> PathBuf {
 
 pub fn build(store: Store, dir: &Path, mut opts: BuildOpts) -> Result<()> {
     let host_platform = HostPlatform::current()?;
+    let limits_root = store.root.clone();
+    if opts.experimental_ohm {
+        if let Err(error) = ohm::validate(&opts, &host_platform.triple(), dir) {
+            // Never silently turn a local-only request into a cache upload.
+            if !opts.ohm_from_env || opts.upload_cache || opts.pending_uploads.is_some() {
+                return Err(error);
+            }
+            eprintln!(
+                "corgi: ignoring CORGI_EXPERIMENTAL_OHM: {error:#}; using the normal toolchain"
+            );
+            opts.experimental_ohm = false;
+        }
+    }
+    let store = if opts.experimental_ohm {
+        status!(
+            "Experimental",
+            "{} (local development only; remote cache disabled)",
+            ohm::VERSION
+        );
+        Store::new(store.root.join("experiments").join(ohm::VERSION))?.with_limits(store.limits())
+    } else {
+        store
+    };
     if host_platform == HostPlatform::Darwin {
         check_macos_sandbox()?;
     }
@@ -6165,7 +6214,7 @@ pub fn build(store: Store, dir: &Path, mut opts: BuildOpts) -> Result<()> {
     // Last, so the report above counts too; failed builds write to the store
     // as well, so limits apply whatever the outcome.
     if !limits.is_unlimited() {
-        let enforced = Store::new(store_root)
+        let enforced = Store::new(limits_root)
             .and_then(|store| crate::store_limits::enforce(&store.with_limits(limits)));
         if let Err(error) = enforced {
             eprintln!("corgi warning: could not enforce store limits: {error:#}");
@@ -6183,6 +6232,8 @@ fn build_inner(
 ) -> Result<()> {
     raise_file_descriptor_limit()?;
     let BuildOpts {
+        experimental_ohm,
+        ohm_from_env: _,
         verbose,
         upload_cache,
         pending_uploads,
@@ -6261,15 +6312,20 @@ fn build_inner(
         supplied_rust,
         rust_toolchain,
         standard_library_manifest,
-    } = select_toolchain(
-        &store,
-        host_platform,
-        &dir,
-        &host_guess,
-        requested_target.as_deref(),
-        build_std,
-        &cargo_config.env,
-    )?;
+    } = if experimental_ohm {
+        anyhow::ensure!(!build_std, "experimental Ohm does not support build-std");
+        ohm::provision(&store, &host_guess)?
+    } else {
+        select_toolchain(
+            &store,
+            host_platform,
+            &dir,
+            &host_guess,
+            requested_target.as_deref(),
+            build_std,
+            &cargo_config.env,
+        )?
+    };
     let native_toolchain = supplied_rust
         .as_ref()
         .map(|rust| NativeToolchain::resolve(rust, native_environment.clone()))
@@ -6301,9 +6357,11 @@ fn build_inner(
             .trim()
             .to_string();
         (rust.version.clone(), host)
-    } else if (zig_target.is_some()
-        || (host_platform == HostPlatform::Linux && toolchain_source == ToolchainSource::Managed))
-        && (channel.starts_with("nightly-") || channel.starts_with("beta-"))
+    } else if experimental_ohm
+        || (zig_target.is_some()
+            || (host_platform == HostPlatform::Linux
+                && toolchain_source == ToolchainSource::Managed))
+            && (channel.starts_with("nightly-") || channel.starts_with("beta-"))
     {
         // A dated channel does not tell us the semver release required by
         // cargo-zigbuild. Only this combination needs the actual release line.
@@ -6330,7 +6388,10 @@ fn build_inner(
     if host != host_guess {
         bail!("host triple mismatch: corgi resolved {host_guess}, pinned rustc reports {host}");
     }
-    let corgi_toml = read_corgi_toml(&dir)?.unwrap_or_default();
+    let mut corgi_toml = read_corgi_toml(&dir)?.unwrap_or_default();
+    if experimental_ohm {
+        corgi_toml.cache = None;
+    }
     // Rustflags resolve against the platform a unit compiles for; host
     // units (build scripts, proc-macros) only get them when no explicit
     // --target splits the platforms — cargo's rule, load-bearing for
@@ -6403,6 +6464,9 @@ fn build_inner(
     // version string so it reaches every action key.
     let rust_src = Path::new(&sysroot).join("lib/rustlib/src/rust").exists();
     let mut rustc_version = format!("{rustc_version}rust-src: {rust_src}\n");
+    if experimental_ohm {
+        rustc_version.push_str(&format!("ohm-v2: {}\n", ohm::checksum(&host)?));
+    }
     if let Some(native) = &native_toolchain {
         rustc_version.push_str(&format!("native-toolchain: {}\n", native.identity));
     }
@@ -6965,7 +7029,19 @@ fn build_inner(
     let profile_flags = units
         .iter()
         .enumerate()
-        .map(|(i, unit)| effective_profile_flags(unit, check_mode[i], lto[i]))
+        .map(|(i, unit)| {
+            let mut flags = effective_profile_flags(unit, check_mode[i], lto[i]);
+            if experimental_ohm {
+                ohm::add_flags(
+                    &mut flags,
+                    unit,
+                    &meta.packages[unit.pkg],
+                    mode,
+                    no_incremental,
+                );
+            }
+            flags
+        })
         .collect::<Vec<_>>();
     let incremental = units
         .iter()
@@ -7386,6 +7462,9 @@ fn build_inner(
     )?;
     let target_dir = target_dir.unwrap_or_else(|| Path::new(&workspace_root).join("target"));
     let mut ctx = Ctx {
+        experimental_ohm,
+        ohm_relink_attempted: AtomicBool::new(false),
+        ohm_retry: false,
         store,
         verbose,
         rustc,
@@ -7480,8 +7559,11 @@ fn build_inner(
     register_report_units(&ctx);
     finish_report_stage(&recorder, "prepare", report_stage_start);
     report_stage_start = begin_report_stage(&recorder, "build");
-    let results: Vec<OnceLock<UnitResult>> =
+    let mut results: Vec<OnceLock<UnitResult>> =
         (0..ctx.units.len()).map(|_| OnceLock::new()).collect();
+    // Local-only Ohm can retry a failed graph before publishing or running anything.
+    let local = (experimental_ohm && matches!(mode, Mode::Build | Mode::Run))
+        .then(|| ohm::schedule_local(&mut ctx, &mut results));
     remote_cache::run_with_publisher(
         &ctx,
         &results,
@@ -7489,7 +7571,7 @@ fn build_inner(
         upload_cache,
         pending_uploads.as_deref(),
         |publish| {
-            let scheduled = schedule(&ctx, &results, publish);
+            let scheduled = local.unwrap_or_else(|| schedule(&ctx, &results, publish));
             recorder.update(|report| {
                 report.counters.source_hash_ns = ctx.src_hash_nanos.load(Ordering::Relaxed)
             });
@@ -11516,6 +11598,7 @@ fn expected_outputs(
 /// pool, and wake dependents — while this same rustc continues codegen.
 type StreamedCompileResult = (bool, String, Option<(Arc<ResolvedAction>, String)>);
 
+#[allow(clippy::too_many_arguments)]
 fn run_rustc_streaming(
     ctx: &Ctx,
     cmd: &mut Command,
@@ -11524,6 +11607,7 @@ fn run_rustc_streaming(
     fire_meta: &(dyn Fn(usize, MetaOut) + Sync),
     race: Option<&compiler_race::Race>,
     stderr_path: &Path,
+    dep_file: &Path,
 ) -> Result<StreamedCompileResult> {
     use std::io::BufRead;
     let pkg_name = &ctx.meta.packages[ctx.units[uidx].pkg].name;
@@ -11541,6 +11625,11 @@ fn run_rustc_streaming(
                     }
                     let bytes = fs::read(path).with_context(|| format!("reading rmeta {path}"))?;
                     let hash = ctx.store.insert_bytes(&bytes)?;
+                    if ohm::enabled(ctx, uidx)
+                        && !ohm::requires_recheck(&fs::read_to_string(dep_file)?)
+                    {
+                        ohm::record_interface(ctx, &action.key, &hash, &v)?;
+                    }
                     let file = Path::new(path)
                         .file_name()
                         .map(|f| f.to_string_lossy().into_owned())
@@ -12466,6 +12555,11 @@ fn finalize_compile_action(
     let dep_info = fs::read_to_string(dep_file)
         .with_context(|| format!("reading dep-info {}", dep_file.display()))?;
     let package_root = ctx.meta.packages[ctx.units[index].pkg].root();
+    let dep_info = if ohm::enabled(ctx, index) {
+        ohm::checked_dep_info(dep_info, dep_file)?
+    } else {
+        dep_info
+    };
     let package_files =
         dep_info_package_files(&dep_info, compile_dir, &package_root, allowed_inputs)?;
     let mut spec = execution_spec.clone();
@@ -12680,7 +12774,23 @@ fn compile(
     };
     fs::create_dir_all(&scratch)?;
     let package_inputs = ctx.package_read_inputs(unit.pkg, PackageReadPhase::Compile)?;
-    let _staging = compiler_race::Staging(vec![scratch.clone(), stage_root.clone()]);
+    let mut staging = compiler_race::Staging(vec![scratch.clone(), stage_root.clone()]);
+    let dep_file = outdir.join(format!("{crate_name}-{ef16}.d"));
+    let relink = if ohm::enabled(ctx, uidx) {
+        Some(ohm::Session::prepare(
+            ctx,
+            uidx,
+            spec,
+            results,
+            metas,
+            &mut externs,
+            incr_dir.as_deref().context("Ohm needs incremental state")?,
+            &mut staging,
+            &dep_file,
+        )?)
+    } else {
+        None
+    };
     let mut allowed_inputs: Vec<PathBuf> =
         vec![ctx.store.root.clone(), PathBuf::from(&ctx.sysroot)];
     if let Some(native) = ctx.toolchain.supplied() {
@@ -12692,7 +12802,33 @@ fn compile(
         }
     }
     allowed_inputs.extend(package_inputs.paths.iter().cloned());
+    if let Some(session) = &relink {
+        if let Some((old_key, mut result)) = session.reusable_library(ctx, uidx, &dep_file)? {
+            let action = finalize_compile_action(
+                ctx,
+                uidx,
+                &execution_spec,
+                &dep_file,
+                compile_dir,
+                &allowed_inputs,
+            )?;
+            result.dep_digests = dep_digests;
+            result.ohm_reused = true;
+            ohm::forward_interface(ctx, &old_key, &action.key, &result)?;
+            save_compile_manifest(ctx, &action)?;
+            ctx.materialize_action(uidx, &action.key, &result)?;
+            record_resolved_action(ctx, uidx, &action)?;
+            if !result.stderr.is_empty() {
+                eprint!("{}", result.stderr);
+            }
+            status!("Reusing", "{} (Ohm: unchanged interfaces)", spec.crate_name);
+            return finish_compile(plan, action, true, result, phases);
+        }
+    }
     let mut reads: Vec<&Path> = package_inputs.paths.iter().map(PathBuf::as_path).collect();
+    if let Some(session) = &relink {
+        reads.push(&session.dependencies);
+    }
     if clippy_action {
         if let Some(conf) = &ctx.clippy_conf {
             reads.push(conf.as_path());
@@ -12760,7 +12896,11 @@ fn compile(
         .arg(target_sysroot.unwrap_or_else(|| Path::new(&ctx.sysroot)));
     cmd.arg("--crate-name").arg(crate_name);
     cmd.arg("--edition").arg(&target.edition);
-    cmd.arg(src_rel);
+    if let Some(session) = &relink {
+        session.configure(&mut cmd, src_rel);
+    } else {
+        cmd.arg(src_rel);
+    }
     cmd.arg("--crate-type").arg(crate_type);
     if self_checked {
         cmd.arg("--emit=metadata,dep-info");
@@ -12871,12 +13011,17 @@ fn compile(
     cmd.arg(format!("-Cmetadata={}", ctx.idents[uidx]));
     cmd.arg(format!("-Cextra-filename=-{ef16}"));
     cmd.arg("--out-dir").arg(&outdir);
-    if !is_linking(ctx, uidx) {
+    if let Some(session) = &relink {
         cmd.arg("-L")
-            .arg(format!("dependency={}", ctx.pool_meta.display()));
+            .arg(format!("dependency={}", session.dependencies.display()));
+    } else {
+        if !is_linking(ctx, uidx) {
+            cmd.arg("-L")
+                .arg(format!("dependency={}", ctx.pool_meta.display()));
+        }
+        cmd.arg("-L")
+            .arg(format!("dependency={}", ctx.pool_link.display()));
     }
-    cmd.arg("-L")
-        .arg(format!("dependency={}", ctx.pool_link.display()));
     for (name, path) in &externs {
         cmd.arg("--extern")
             .arg(format!("{name}={}", path.display()));
@@ -12963,7 +13108,6 @@ fn compile(
     } else {
         None
     };
-    let dep_file = outdir.join(format!("{crate_name}-{ef16}.d"));
     let finalize_action = || {
         finalize_compile_action(
             ctx,
@@ -12981,7 +13125,7 @@ fn compile(
         })
     };
     let t_rustc = Instant::now();
-    let (success, stderr, streamed_action) = if self_pipelined {
+    let (success, mut stderr, streamed_action) = if self_pipelined {
         run_rustc_streaming(
             ctx,
             &mut cmd,
@@ -12990,6 +13134,7 @@ fn compile(
             fire_meta,
             race,
             &scratch.join("compiler.stderr"),
+            &dep_file,
         )?
     } else if ctx.remote_reads_enabled() {
         cmd.stdout(Stdio::null());
@@ -13029,6 +13174,9 @@ fn compile(
             stderr
         );
     }
+    if let Some(session) = &relink {
+        session.finish(&dep_file, &mut stderr)?;
+    }
     if !stderr.trim().is_empty() {
         eprint!("{stderr}");
     }
@@ -13040,6 +13188,9 @@ fn compile(
         None => (finalize_action()?, None),
     };
     phases.validate_ns = t_val.elapsed().as_nanos() as u64;
+    if let Some(session) = &relink {
+        session.remember_library(&dep_file, &action.key)?;
+    }
     fs::remove_file(&dep_file).ok(); // references the tmp outdir; never cached
     let key = &action.key;
 
@@ -13102,7 +13253,7 @@ location-free — resolve paths at runtime instead of baking them in at build ti
         fs::remove_dir_all(&stage_root).context("removing compiler staging directory")?;
     }
     // Cleanup must finish before another compiler can reuse the shared incremental scratch.
-    drop(_staging);
+    drop(staging);
     // rustc is done with the session state, so another action of this unit
     // may take it over.
     incr_lock.take();
@@ -13120,6 +13271,7 @@ location-free — resolve paths at runtime instead of baking them in at build ti
         );
     }
     let res = ActionResult {
+        ohm_reused: false,
         outputs,
         stderr,
         bs: None,
@@ -13144,6 +13296,13 @@ location-free — resolve paths at runtime instead of baking them in at build ti
     if plan.cache_policy.export_directory().is_some() {
         return finish_compile(plan, action, false, res, phases);
     }
+    save_compile_manifest(ctx, &action)?;
+    ctx.materialize_action(uidx, key, &res)?;
+    phases.finish_ns = t_finish.elapsed().as_nanos() as u64;
+    finish_compile(plan, action, false, res, phases)
+}
+
+fn save_compile_manifest(ctx: &Ctx, action: &ResolvedAction) -> Result<()> {
     let mut manifest_spec = action.spec.clone();
     if let Some(read_set) = manifest_spec.local_read_set_mut() {
         let files = std::mem::take(read_set);
@@ -13155,9 +13314,7 @@ location-free — resolve paths at runtime instead of baking them in at build ti
             &crate::store::ReadSetManifestEntry { files },
         )?;
     }
-    ctx.materialize_action(uidx, key, &res)?;
-    phases.finish_ns = t_finish.elapsed().as_nanos() as u64;
-    finish_compile(plan, action, false, res, phases)
+    Ok(())
 }
 
 /// Preserves override order before sorting environment variables for action identity.
@@ -13641,6 +13798,7 @@ fn run_build_script(
         .context("build-script dependencies missing before execution")?;
     let out_dir_hash = out_dir.hash.clone();
     let res = ActionResult {
+        ohm_reused: false,
         outputs: vec![],
         stderr,
         bs: Some(bs),

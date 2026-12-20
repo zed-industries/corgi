@@ -20,7 +20,7 @@ mod windows;
 mod zig;
 
 use anyhow::Result;
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, FromArgMatches};
 
 /// Exact Xcode build from which CI packages the Metal compiler.
 pub const METAL_XCODE_BUILD: &str = "16A242d";
@@ -82,12 +82,23 @@ fn real_main() -> Result<()> {
         None => std::env::current_dir()?,
     };
     self_update::update_if_required(&invocation_dir, &argv)?;
+    let mut matches = cli::Cli::command()
+        .try_get_matches_from(argv)
+        .map_err(cli::explain_parse_error)
+        .unwrap_or_else(|error| error.exit());
+    let ohm_source = matches.subcommand().and_then(|(_, args)| {
+        args.try_get_one::<bool>("experimental_ohm")
+            .ok()
+            .flatten()
+            .filter(|enabled| **enabled)
+            .and_then(|_| args.value_source("experimental_ohm"))
+    });
     let cli::Cli {
         dir,
         manifest_path,
         verbose,
         command,
-    } = cli::Cli::try_parse_from(argv)
+    } = cli::Cli::from_arg_matches_mut(&mut matches)
         .map_err(cli::explain_parse_error)
         .unwrap_or_else(|error| error.exit());
     let dir = if let Some(manifest) = manifest_path {
@@ -135,7 +146,10 @@ fn real_main() -> Result<()> {
         match cache.ready_macos_cache_path()? {
             Some(path) => path,
             None => {
-                if cfg!(target_os = "macos") && cache.macos_cache_path.is_some() {
+                if cfg!(target_os = "macos")
+                    && cache.macos_cache_path.is_some()
+                    && ohm_source.is_none()
+                {
                     eprintln!("Remote caching available: run `corgi cache setup`");
                 }
                 store::default_root()?
@@ -232,6 +246,8 @@ fn real_main() -> Result<()> {
                     &dir,
                     build::BuildOpts {
                         verbose,
+                        experimental_ohm: args.experimental_ohm,
+                        ohm_from_env: ohm_source == Some(clap::parser::ValueSource::EnvVariable),
                         upload_cache: args.upload,
                         pending_uploads: args.pending_uploads,
                         release: args.release,

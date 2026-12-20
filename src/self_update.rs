@@ -30,6 +30,14 @@ pub fn update_if_required(start: &Path, argv: &[OsString]) -> Result<()> {
     if required <= current {
         return Ok(());
     }
+    if std::env::var_os("CORGI_EXPERIMENTAL_OHM").is_some()
+        || argv
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--experimental-ohm")
+    {
+        eprintln!("corgi warning: switching to required corgi {required}; that version may not support experimental Ohm");
+    }
 
     let installed = install(&crate::store::default_root()?, &required)?;
     let mut replacement = Command::new(&installed);
