@@ -1436,6 +1436,39 @@ fn cfg_checking_uses_cargo_and_build_script_declarations() {
 }
 
 #[test]
+fn experimental_ohm_is_opt_in_and_cannot_publish() {
+    for (args, value) in [
+        (vec!["build", "--experimental-ohm"], "false"),
+        (vec!["check"], "1"),
+        (vec!["test"], "true"),
+    ] {
+        let output = corgi_command()
+            .args(args)
+            .arg("--upload")
+            .env("CORGI_EXPERIMENTAL_OHM", value)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("experimental Ohm cannot upload") || stderr.contains("no ohm-"),
+            "{stderr}"
+        );
+    }
+    let output = corgi_command()
+        .args(["run", "--release"])
+        .env("CORGI_EXPERIMENTAL_OHM", "true")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("experimental Ohm is limited") || stderr.contains("no ohm-"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn incremental_mode_separates_action_and_compiler_identities() {
     let directory = TestDirectory::new("incremental-action-identity");
     let workspace = directory.path.join("workspace");

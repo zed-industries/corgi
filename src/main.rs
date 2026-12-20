@@ -232,6 +232,7 @@ fn real_main() -> Result<()> {
                     &dir,
                     build::BuildOpts {
                         verbose,
+                        experimental_ohm: args.experimental_ohm,
                         upload_cache: args.upload,
                         pending_uploads: args.pending_uploads,
                         release: args.release,

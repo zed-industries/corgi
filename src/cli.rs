@@ -186,6 +186,10 @@ pub enum MessageFormat {
 
 #[derive(Debug, Args, Default)]
 pub struct BuildArgs {
+    /// Use the experimental Ohm toolchain for local native development (no remote cache)
+    #[arg(long, env = "CORGI_EXPERIMENTAL_OHM", value_parser = clap::builder::BoolishValueParser::new())]
+    pub experimental_ohm: bool,
+
     /// Use the release profile
     #[arg(long, conflicts_with = "profile")]
     pub release: bool,
