@@ -1554,6 +1554,42 @@ struct Fixture {
     store: PathBuf,
 }
 
+// Remote-cache tests need independent stores, not repeated SDK extraction.
+// Clone installed tools only: wrappers embed store paths and build results
+// must start cold. Unlike hard links, APFS clones isolate subsequent writes.
+#[cfg(target_os = "macos")]
+fn seed_fixture_tools(shared: &Path, store: &Path) {
+    use std::ffi::CString;
+
+    let shared_tools = shared.join("tools");
+    if !shared_tools.is_dir() {
+        return;
+    }
+    let tools = store.join("tools");
+    fs::create_dir(&tools).unwrap();
+    for entry in fs::read_dir(shared_tools).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let tool = name.to_string_lossy();
+        let Some((package, _)) = tool.rsplit_once('-') else {
+            continue;
+        };
+        if !tool.starts_with("rust-")
+            && !matches!(package, "llvm-tools" | "macos-sdk" | "metal" | "zig")
+        {
+            continue;
+        }
+        let source = CString::new(entry.path().as_os_str().as_encoded_bytes()).unwrap();
+        let destination = CString::new(tools.join(&name).as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: both paths are NUL-terminated and live through the call.
+        if unsafe { libc::clonefile(source.as_ptr(), destination.as_ptr(), 0) } != 0 {
+            // Other volumes or filesystems can still provision tools normally.
+            let error = std::io::Error::last_os_error();
+            eprintln!("Could not clone {tool}: {error}");
+        }
+    }
+}
+
 impl Fixture {
     fn new(name: &str) -> Self {
         let directory = TestDirectory::new(name);
@@ -1564,6 +1600,10 @@ impl Fixture {
             directory,
         };
         fs::create_dir_all(&fixture.store).unwrap();
+        #[cfg(target_os = "macos")]
+        if let Some(shared) = std::env::var_os("CORGI_TEST_SHARED_STORE") {
+            seed_fixture_tools(Path::new(&shared), &fixture.store);
+        }
         fs::create_dir_all(fixture.directory.path.join("home/.config/corgi")).unwrap();
         fixture.write(
             "Cargo.toml",

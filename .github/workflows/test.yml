@@ -120,6 +120,22 @@ jobs:
             ./target/debug/corgi cache upload "$RUNNER_TEMP/tests.json"
           fi
 
+  # Keep the default shell's package build and sandboxed unit checks off
+  # the integration critical path without losing Nix packaging coverage.
+  linux-nix:
+    needs: verified
+    if: ${{ !cancelled() && !needs.verified.outputs.run }}
+    runs-on: namespace-profile-linux-ex;overrides.cache-tag=corgi-linux-nix
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
+        with:
+          path: /nix
+      - uses: cachix/install-nix-action@v31
+      - name: Check the packaged Corgi in the default dev shell
+        run: nix develop --command corgi --version
+
   linux-integration:
     needs: verified
     if: ${{ !cancelled() && !needs.verified.outputs.run }}
@@ -140,7 +156,7 @@ jobs:
       - uses: cachix/install-nix-action@v31
       - name: Build Corgi
         # Linux end-to-end tests use the dev shell's supplied Rust and Clang.
-        run: nix develop --command cargo build --locked
+        run: nix develop .#integration --command cargo build --locked
       - name: Configure private cache reads
         env:
           CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_ACCESS_KEY_ID }}
@@ -149,7 +165,7 @@ jobs:
       - name: Run end-to-end tests
         # Linux does not support a store shared between tests yet, so each
         # test uses its own.
-        run: nix develop --command ./target/debug/corgi test --test end_to_end --force
+        run: nix develop .#integration --command ./target/debug/corgi test --test end_to_end --force
 
   linux-smoke:
     needs: verified

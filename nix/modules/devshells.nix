@@ -21,25 +21,11 @@
           exec nix develop --command ${selfTest}/bin/corgi-self-test "$@"
         '';
       };
-    in
-    {
-      apps.self-test = {
-        type = "app";
-        program = "${selfTestLauncher}/bin/corgi-self-test";
-        meta.description = "Build and test the Corgi checkout with packaged Corgi";
-      };
-
-      devShells.default = (pkgs.mkShell.override { inherit (corgi) stdenv; }) {
+      shell = extraPackages: (pkgs.mkShell.override { inherit (corgi) stdenv; }) {
         name = "corgi-dev";
         inputsFrom = [ corgi ];
         nativeBuildInputs = [ pkgs.rustPlatform.bindgenHook ];
-        packages = [
-          corgi
-          corgi.rustToolchain
-          selfTest
-          config.formatter
-        ]
-        ++ corgi.runtimeTools;
+        packages = [ corgi.rustToolchain ] ++ extraPackages ++ corgi.runtimeTools;
 
         env = {
           CORGI_RUST_TOOLCHAIN = "${corgi.rustToolchain}";
@@ -51,5 +37,20 @@
           SDKROOT = pkgs.apple-sdk_15.sdkroot;
         };
       };
+    in
+    {
+      apps.self-test = {
+        type = "app";
+        program = "${selfTestLauncher}/bin/corgi-self-test";
+        meta.description = "Build and test the Corgi checkout with packaged Corgi";
+      };
+
+      devShells.default = shell [
+        corgi
+        selfTest
+        config.formatter
+      ];
+      # CI bootstraps the checkout with Cargo, independently of the Nix package.
+      devShells.integration = shell [ ];
     };
 }
