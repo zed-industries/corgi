@@ -6,6 +6,7 @@ use crate::sandbox::linux::{host_runtime_paths, setup_linux_sandbox};
 use crate::sandbox::macos::{check_macos_sandbox, setup_macos_sandbox};
 use crate::sandbox::Sandbox;
 use crate::store::{sha256_hex, Store, CACHE_TTL};
+use crate::test_runner::{spawn_retrying_busy, wait_for_test, TestHarness};
 use anyhow::{bail, ensure, Context, Result};
 use path_slash::PathExt as _;
 use regex::RegexSet;
@@ -15,7 +16,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -64,8 +65,10 @@ fn terminal_color_policy() {
 
 mod cargo_messages;
 mod compiler_race;
+mod deferred;
 mod downloads;
 mod remote_cache;
+pub use deferred::{import_test_results, TestExport};
 
 // Profiles come per unit from cargo's unit graph — inheritance,
 // build-override, per-package overrides, and platform defaults already
@@ -518,19 +521,15 @@ struct UnitResult {
     phases: Phases,
 }
 
-struct TestHarness {
-    unit_id: usize,
-    name: String,
-    path: PathBuf,
-    cwd: PathBuf,
-    binary_environment: Vec<(String, String)>,
-    action_key: String,
-    cache_bypassed: bool,
-    discovery_ns: u64,
-    tests: Vec<String>,
+impl UnitResult {
+    fn deferred(&self) -> bool {
+        matches!(&self.action.spec, ActionSpec::TestRun(spec) if spec.deferred.is_some())
+            && self.res.test_result.is_none()
+    }
 }
 
 struct TestOptions {
+    deferred: Option<crate::test_runner::ExecutionTarget>,
     filters: Vec<String>,
     arguments: Vec<String>,
     timeout: Option<Duration>,
@@ -541,6 +540,16 @@ impl TestOptions {
     fn canonical(&self) -> bool {
         self.filters.is_empty() && self.arguments.is_empty()
     }
+
+    fn execution_target(
+        &self,
+        unit: &Unit,
+        host: &str,
+    ) -> Option<&crate::test_runner::ExecutionTarget> {
+        self.deferred
+            .as_ref()
+            .filter(|target| !unit.host || target.triple == host)
+    }
 }
 
 struct BenchmarkExecutable {
@@ -548,61 +557,6 @@ struct BenchmarkExecutable {
     path: PathBuf,
     cwd: PathBuf,
     binary_environment: Vec<(String, String)>,
-}
-
-struct TestCase {
-    harness: usize,
-    name: String,
-}
-
-struct TestOutcome {
-    harness: usize,
-    name: String,
-    success: bool,
-    killed: bool,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    elapsed: std::time::Duration,
-}
-
-struct TimedTestOutcome {
-    harness: usize,
-    start_ns: u64,
-    end_ns: u64,
-    outcome: Result<TestOutcome>,
-}
-
-struct TestCaptureFile {
-    path: PathBuf,
-}
-
-impl TestCaptureFile {
-    fn create(directory: &Path, stream: &str) -> Result<(Self, fs::File)> {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let path = directory.join(format!("{id}-{stream}"));
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(file) => return Ok((Self { path }, file)),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error).context("creating test output capture"),
-            }
-        }
-    }
-
-    fn read(&self) -> Result<Vec<u8>> {
-        fs::read(&self.path).context("reading captured test output")
-    }
-}
-
-impl Drop for TestCaptureFile {
-    fn drop(&mut self) {
-        fs::remove_file(&self.path).ok();
-    }
 }
 
 pub struct Ctx {
@@ -1807,6 +1761,8 @@ enum ActionSpec {
 #[derive(Clone, Serialize, Deserialize)]
 struct TestRunActionSpec {
     tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deferred: Option<crate::test_runner::ExecutionTarget>,
     dependencies: Vec<PlannedActionDependency>,
     filters: Vec<String>,
     arguments: Vec<String>,
@@ -2035,11 +1991,18 @@ fn action_spec_with_producer_keys(
             // names inside one content-addressed directory so binaries that locate
             // companion binaries via `current_exe().parent().join(...)` work just
             // like under Cargo's target/debug/.
-            let bundle_dir = ctx
-                .store
-                .root
-                .join("bins")
-                .join(binary_bundle_key(&binary_deps));
+            let key = binary_bundle_key(&binary_deps);
+            let bundle_dir = if ctx
+                .test_options
+                .execution_target(&ctx.units[index], &ctx.host)
+                .is_some()
+            {
+                // env!("CARGO_BIN_EXE_…") is compiled into integration tests.
+                // Only their package-relative working directory is portable.
+                PathBuf::from(format!(".corgi-bin-{key}"))
+            } else {
+                ctx.store.root.join("bins").join(key)
+            };
             for (target_name, file_name, _) in &binary_deps {
                 spec.environment.push((
                     format!("CARGO_BIN_EXE_{target_name}"),
@@ -2191,6 +2154,7 @@ fn compute_action_plans(ctx: &Ctx, export_only: Option<&Path>) -> Result<Vec<Act
             (
                 ActionSpec::TestRun(TestRunActionSpec {
                     tool: TOOL_VERSION.to_string(),
+                    deferred: ctx.test_options.execution_target(unit, &ctx.host).cloned(),
                     dependencies,
                     filters: ctx.test_options.filters.clone(),
                     arguments: ctx.test_options.arguments.clone(),
@@ -5698,6 +5662,7 @@ pub struct BuildOpts {
     /// Report exported artifacts using Cargo's JSON message format.
     pub json: bool,
     pub no_run: bool,
+    pub test_export: Option<TestExport>,
     /// Ignore cached successful test results while retaining build cache hits.
     pub force_tests: bool,
     /// Per-test timeout. `None` waits indefinitely, matching Cargo.
@@ -6188,6 +6153,7 @@ fn build_inner(
         locked,
         json,
         no_run,
+        test_export,
         force_tests,
         test_timeout,
         test_filters,
@@ -6326,6 +6292,8 @@ fn build_inner(
     } else {
         target_rustflags.clone()
     };
+    // Do not transfer the builder's native tool paths to a different machine.
+    let runner_defaults = test_export.as_ref().map(|_| cargo_config.env.clone());
     let mut config_env = cargo_config.env;
     if let Some(native) = &native_toolchain {
         for (name, value) in &native.environment {
@@ -6884,6 +6852,13 @@ fn build_inner(
         {
             bail!("pass arguments to test harnesses with --");
         }
+        ensure!(
+            test_export.is_none()
+                || !units
+                    .iter()
+                    .any(|unit| { unit.is_root && unit.kind == Kind::Test && !unit.test_harness }),
+            "cannot export a harness = false target"
+        );
         for index in 0..units.len() {
             if units[index].is_root
                 && matches!(units[index].kind, Kind::Test)
@@ -7365,6 +7340,14 @@ fn build_inner(
         units.iter().map(|unit| unit.pkg),
         Path::new(&workspace_root),
     )?;
+    let deferred = test_export
+        .as_ref()
+        .map(|export| crate::test_runner::ExecutionTarget {
+            triple: target_triple.to_string(),
+            environment: export.environment.clone(),
+            protocol: crate::test_runner::PROTOCOL,
+            timeout: test_timeout,
+        });
     let target_dir = target_dir.unwrap_or_else(|| Path::new(&workspace_root).join("target"));
     let mut ctx = Ctx {
         store,
@@ -7429,6 +7412,7 @@ fn build_inner(
             .transpose()?,
         remote_keys: Vec::new(),
         test_options: TestOptions {
+            deferred,
             filters: test_filters.clone(),
             arguments: exec_args.clone(),
             timeout: test_timeout,
@@ -7453,7 +7437,7 @@ fn build_inner(
     let export_only = no_cache_binaries.then(|| ctx.store.tmp_path("export"));
     let _exports = compiler_race::Staging(export_only.iter().cloned().collect());
     ctx.action_plans = compute_action_plans(&ctx, export_only.as_deref())?;
-    if ctx.remote.is_some() {
+    if ctx.remote.is_some() || test_export.is_some() {
         ctx.remote_keys = remote_cache::compute_keys(&ctx)?;
     }
     validate_debug_export_paths(&ctx)?;
@@ -7479,7 +7463,11 @@ fn build_inner(
             let summary = scheduled?;
             report_stage_start = begin_report_stage(&recorder, "export");
 
-            let exports_harnesses = matches!(mode, Mode::Test | Mode::Bench)
+            if let (Some(export), Some(defaults)) = (&test_export, runner_defaults) {
+                export.write(&ctx, &results, &defaults)?;
+            }
+            let exports_harnesses = (matches!(mode, Mode::Test | Mode::Bench)
+                && test_export.is_none())
                 || (matches!(mode, Mode::Build) && !no_export && targets.includes_harnesses());
             if exports_harnesses {
                 fs::create_dir_all("/tmp/corgi/target-tmp")
@@ -7542,7 +7530,9 @@ fn build_inner(
             let requested_outputs = requested_units(&ctx);
             for (i, u) in ctx.units.iter().enumerate() {
                 let mut filenames = Vec::new();
-                if no_export || !matches!(mode, Mode::Build | Mode::Run | Mode::Test | Mode::Bench)
+                if no_export
+                    || test_export.is_some()
+                    || !matches!(mode, Mode::Build | Mode::Run | Mode::Test | Mode::Bench)
                 {
                     break;
                 }
@@ -7593,7 +7583,7 @@ fn build_inner(
                     Err(_) => status!("Output", "`{}`", path.display()),
                 }
             }
-            if matches!(mode, Mode::Test) && !no_run {
+            if matches!(mode, Mode::Test) && !no_run && test_export.is_none() {
                 if !ctx
                     .units
                     .iter()
@@ -8964,46 +8954,6 @@ fn sandboxed_command(
         .command(program, Path::new(&ctx.workspace_root), extra_reads, writes)
 }
 
-/// Retry `ETXTBSY` (`ExecutableFileBusy`) briefly on Linux, where a concurrent
-/// worker's `fork()` can momentarily inherit a writable fd to a freshly staged
-/// binary before its `exec()` closes `O_CLOEXEC` descriptors.
-fn spawn_retrying_busy(command: &mut Command) -> io::Result<Child> {
-    let mut delay = Duration::from_millis(5);
-    for attempt in 0..10 {
-        match command.spawn() {
-            Ok(child) => return Ok(child),
-            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 9 => {
-                std::thread::sleep(delay);
-                delay = (delay * 2).min(Duration::from_millis(100));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!()
-}
-
-fn output_retrying_busy(command: &mut Command) -> io::Result<std::process::Output> {
-    let mut delay = Duration::from_millis(5);
-    for attempt in 0..10 {
-        match command.output() {
-            Ok(output) => return Ok(output),
-            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 9 => {
-                std::thread::sleep(delay);
-                delay = (delay * 2).min(Duration::from_millis(100));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!()
-}
-
-fn configure_test_command(harness: &TestHarness) -> Command {
-    let mut command = Command::new(&harness.path);
-    command.current_dir(&harness.cwd);
-    command.envs(harness.binary_environment.iter().cloned());
-    command
-}
-
 fn run_benchmarks(benchmarks: &[BenchmarkExecutable], exec_args: &[String]) -> Result<()> {
     if benchmarks.is_empty() {
         bail!("no benchmarks found");
@@ -9055,98 +9005,6 @@ fn run_opaque_tests(
     Ok(())
 }
 
-fn parse_test_list(stdout: &[u8], harness: &str) -> Result<Vec<String>> {
-    let text = std::str::from_utf8(stdout)
-        .with_context(|| format!("test harness {harness} produced a non-UTF-8 test list"))?;
-    let mut tests = Vec::new();
-    for line in text.lines() {
-        if let Some(name) = line
-            .strip_suffix(": test")
-            .or_else(|| line.strip_suffix(": benchmark"))
-        {
-            tests.push(name.to_string());
-        }
-    }
-    tests.sort();
-    tests.dedup();
-    Ok(tests)
-}
-
-fn matches_test_filters(filters: &RegexSet, test_name: &str) -> bool {
-    filters.patterns().is_empty() || filters.is_match(test_name)
-}
-
-fn list_tests(harness: &TestHarness, ignored: bool) -> Result<Vec<String>> {
-    let mut command = configure_test_command(harness);
-    command.args(["--list", "--format", "terse"]);
-    if ignored {
-        command.arg("--ignored");
-    }
-    let output = output_retrying_busy(&mut command)
-        .with_context(|| format!("listing tests in {}", harness.name))?;
-    if !output.status.success() {
-        io::Write::write_all(&mut io::stderr(), &output.stdout).ok();
-        io::Write::write_all(&mut io::stderr(), &output.stderr).ok();
-        bail!("test harness {} failed while listing tests", harness.name);
-    }
-    parse_test_list(&output.stdout, &harness.name)
-}
-
-fn wait_for_test(child: &mut Child, timeout: Option<Duration>) -> Result<(ExitStatus, bool)> {
-    let Some(timeout) = timeout else {
-        return child
-            .wait()
-            .context("waiting for test process")
-            .map(|status| (status, false));
-    };
-    let started = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().context("waiting for test process")? {
-            return Ok((status, false));
-        }
-        let elapsed = started.elapsed();
-        if elapsed >= timeout {
-            terminate_test_process(child)?;
-            let status = child.wait().context("waiting for timed-out test process")?;
-            return Ok((status, true));
-        }
-        std::thread::sleep((timeout - elapsed).min(Duration::from_millis(10)));
-    }
-}
-
-fn terminate_test_process(child: &mut Child) -> Result<()> {
-    child.kill().context("terminating timed-out test process")
-}
-
-fn run_test_case(
-    harness: &TestHarness,
-    name: &str,
-    exec_args: &[String],
-    timeout: Option<Duration>,
-    capture_directory: &Path,
-) -> Result<TestOutcome> {
-    let started = Instant::now();
-    let mut command = configure_test_command(harness);
-    command.args(["--exact", name, "--nocapture"]);
-    command.args(exec_args);
-    let (stdout_capture, stdout_file) = TestCaptureFile::create(capture_directory, "stdout")?;
-    let (stderr_capture, stderr_file) = TestCaptureFile::create(capture_directory, "stderr")?;
-    command.stdout(Stdio::from(stdout_file));
-    command.stderr(Stdio::from(stderr_file));
-    let mut child = spawn_retrying_busy(&mut command)
-        .with_context(|| format!("running {} {name}", harness.name))?;
-    let (status, killed) = wait_for_test(&mut child, timeout)?;
-    Ok(TestOutcome {
-        harness: 0,
-        name: name.to_string(),
-        success: status.success(),
-        killed,
-        stdout: stdout_capture.read()?,
-        stderr: stderr_capture.read()?,
-        elapsed: started.elapsed(),
-    })
-}
-
 fn run_test_action(
     ctx: &Ctx,
     index: usize,
@@ -9190,26 +9048,78 @@ fn run_test_action(
     let binary_environment = test_runtime_environment(ctx, &compile.environment);
     fs::create_dir_all("/tmp/corgi/target-tmp")?;
     let plan = &ctx.action_plans[index];
-    let mut harness = TestHarness {
-        unit_id: index,
+    let harness = TestHarness {
         name: unit.target.name.clone(),
         path,
         cwd: ctx.meta.packages[unit.pkg].root(),
         binary_environment,
-        action_key: action.key.clone(),
-        cache_bypassed: !plan.cache_policy.reads(),
-        discovery_ns: 0,
-        tests: Vec::new(),
     };
     let filters =
         RegexSet::new(&spec.filters).context("compiling test-name regular expressions")?;
-    let test_count = run_tests(
-        ctx,
-        std::slice::from_mut(&mut harness),
-        &filters,
-        &spec.arguments,
-        ctx.test_options.timeout,
-    )?;
+    let mut report = crate::report::TestHarness {
+        unit: ctx.report_unit_keys[index].clone(),
+        name: harness.name.clone(),
+        cache: crate::report::HarnessCache {
+            result: if plan.cache_policy.reads() {
+                crate::report::UnitCacheResult::Miss
+            } else {
+                crate::report::UnitCacheResult::NotChecked
+            },
+            action_key: action.key.clone(),
+            bypassed: !plan.cache_policy.reads(),
+        },
+        discovery_ns: 0,
+        duration_ns: 0,
+        summary: Default::default(),
+        tests: Vec::new(),
+    };
+    let captures = tempfile::tempdir_in(ctx.store.root.join("tmp"))?;
+    let execution = crate::test_runner::Execution {
+        filters: &filters,
+        arguments: &spec.arguments,
+        timeout: ctx.test_options.timeout,
+        jobs: ctx.jobs,
+        verbose: ctx.verbose,
+        captures: captures.path(),
+    };
+    let started = Instant::now();
+    let outcomes = execution.run(
+        &harness,
+        || ctx.jobserver.acquire().context("acquiring test job token"),
+        &mut report.discovery_ns,
+    );
+    report.duration_ns = (started.elapsed().as_nanos() as u64).saturating_sub(report.discovery_ns);
+    let mut failures = Vec::new();
+    if let Ok(tests) = &outcomes {
+        for test in tests {
+            let outcome = if test.killed {
+                report.summary.killed += 1;
+                crate::report::TestStatus::Killed
+            } else if test.success {
+                report.summary.passed += 1;
+                crate::report::TestStatus::Passed
+            } else {
+                report.summary.failed += 1;
+                crate::report::TestStatus::Failed
+            };
+            if !test.success {
+                failures.push(format!("{} {}", harness.name, test.name));
+            }
+            report.tests.push(crate::report::Test {
+                name: test.name.clone(),
+                outcome,
+                duration_ns: test.elapsed.as_nanos() as u64,
+            });
+        }
+    }
+    ctx.report.update(|r| r.test_harnesses.push(report));
+    let test_count = outcomes?.len() as u64;
+    ensure!(
+        failures.is_empty(),
+        "{} test(s) failed: {}",
+        failures.len(),
+        failures.join(", ")
+    );
     let dep_digests = compute_dep_digests(ctx, index, &|dep| results[dep].get(), &|_| None)
         .context("test dependencies missing before test execution")?;
     let res = ActionResult {
@@ -9238,6 +9148,9 @@ fn summarize_test_actions(ctx: &Ctx, results: &[OnceLock<UnitResult>]) {
             .enumerate()
             .filter(|(_, unit)| matches!(unit.kind, Kind::TestRun))
         {
+            if results[index].get().is_some_and(UnitResult::deferred) {
+                continue;
+            }
             actions += 1;
             if !results[index].get().is_some_and(|result| result.cached) {
                 if let Some(timing) = &report.units[index].timings {
@@ -9289,6 +9202,12 @@ fn summarize_test_actions(ctx: &Ctx, results: &[OnceLock<UnitResult>]) {
             .test_harnesses
             .sort_by(|left, right| left.unit.cmp(&right.unit));
         report.cache.test_results = crate::report::TestResultCache::default();
+        let deferred = report.actions.map_or(0, |actions| actions.deferred) as u64;
+        if ctx.test_options.force {
+            report.cache.test_results.bypassed = deferred;
+        } else {
+            report.cache.test_results.misses = deferred;
+        }
         for harness in &report.test_harnesses {
             if harness.cache.bypassed {
                 report.cache.test_results.bypassed += 1;
@@ -9305,7 +9224,11 @@ fn summarize_test_actions(ctx: &Ctx, results: &[OnceLock<UnitResult>]) {
             .iter()
             .enumerate()
             .filter(|(index, _)| matches!(ctx.units[*index].kind, Kind::TestRun))
-            .all(|(_, result)| result.get().is_some_and(|result| result.cached))
+            .all(|(_, result)| {
+                result
+                    .get()
+                    .is_some_and(|result| result.cached || result.deferred())
+            })
         {
             status!("Finished", "{count} tests passed (cached) in {elapsed:.2}s");
         } else if cached_count > 0 {
@@ -9319,249 +9242,9 @@ fn summarize_test_actions(ctx: &Ctx, results: &[OnceLock<UnitResult>]) {
     }
 }
 
-fn run_tests(
-    ctx: &Ctx,
-    harnesses: &mut [TestHarness],
-    filters: &RegexSet,
-    exec_args: &[String],
-    timeout: Option<Duration>,
-) -> Result<u64> {
-    let result = run_tests_inner(ctx, harnesses, filters, exec_args, timeout);
-    ctx.report.update(|report| {
-        let recorded_unit_ids = report
-            .test_harnesses
-            .iter()
-            .map(|harness| harness.unit.clone())
-            .collect::<std::collections::HashSet<_>>();
-        for harness in harnesses
-            .iter()
-            .filter(|harness| !recorded_unit_ids.contains(&ctx.report_unit_keys[harness.unit_id]))
-        {
-            report.test_harnesses.push(crate::report::TestHarness {
-                unit: ctx.report_unit_keys[harness.unit_id].clone(),
-                name: harness.name.clone(),
-                cache: crate::report::HarnessCache {
-                    result: if harness.cache_bypassed {
-                        crate::report::UnitCacheResult::NotChecked
-                    } else {
-                        crate::report::UnitCacheResult::Miss
-                    },
-                    action_key: harness.action_key.clone(),
-                    bypassed: harness.cache_bypassed,
-                },
-                discovery_ns: harness.discovery_ns,
-                duration_ns: 0,
-                summary: crate::report::TestSummary::default(),
-                tests: Vec::new(),
-            });
-        }
-    });
-    result
-}
-
-fn run_tests_inner(
-    ctx: &Ctx,
-    harnesses: &mut [TestHarness],
-    filters: &RegexSet,
-    exec_args: &[String],
-    timeout: Option<Duration>,
-) -> Result<u64> {
-    let started = Instant::now();
-    let ignored_only = exec_args.iter().any(|argument| argument == "--ignored");
-    let include_ignored = exec_args
-        .iter()
-        .any(|argument| argument == "--include-ignored");
-    let mut queue = VecDeque::new();
-    for (harness_index, harness) in harnesses.iter_mut().enumerate() {
-        let discovery_started = Instant::now();
-        let all_tests = list_tests(harness, false)?;
-        let ignored: BTreeSet<String> = list_tests(harness, true)?.into_iter().collect();
-        let candidates: Vec<String> = if ignored_only {
-            ignored.iter().cloned().collect()
-        } else if include_ignored {
-            all_tests
-        } else {
-            all_tests
-                .into_iter()
-                .filter(|test| !ignored.contains(test))
-                .collect()
-        };
-        harness.tests = candidates
-            .into_iter()
-            .filter(|test| matches_test_filters(filters, test))
-            .collect();
-        harness.discovery_ns = discovery_started.elapsed().as_nanos() as u64;
-        for name in &harness.tests {
-            queue.push_back(TestCase {
-                harness: harness_index,
-                name: name.clone(),
-            });
-        }
-    }
-    let uncached_test_count = queue.len();
-    let test_count = uncached_test_count as u64;
-    if uncached_test_count > 0 {
-        status!("Running", "{uncached_test_count} tests");
-    }
-    // Test output is captured to files rather than pipes so a test that
-    // outlives its harness cannot block a reader. They live in the store's
-    // staging area with everything else corgi writes, whose daily sweep
-    // reclaims them if this process dies before its own cleanup.
-    let capture_directory = ctx.store.tmp_path("test-output");
-    fs::create_dir_all(&capture_directory).context("creating test output directory")?;
-    let queue = Mutex::new(queue);
-    let outcomes = Mutex::new(Vec::<TimedTestOutcome>::new());
-    let reporter = Mutex::new(());
-    // Every worker holds a jobserver token while its test runs, so threads
-    // beyond `jobs` would only block.
-    let worker_count = ctx.jobs.min(uncached_test_count.max(1));
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| loop {
-                let Some(test) = queue.lock().unwrap().pop_front() else {
-                    break;
-                };
-                let test_started_ns = started.elapsed().as_nanos() as u64;
-                let token = match ctx.jobserver.acquire().context("acquiring test job token") {
-                    Ok(token) => token,
-                    Err(error) => {
-                        outcomes.lock().unwrap().push(TimedTestOutcome {
-                            harness: test.harness,
-                            start_ns: test_started_ns,
-                            end_ns: started.elapsed().as_nanos() as u64,
-                            outcome: Err(error),
-                        });
-                        break;
-                    }
-                };
-                let result = run_test_case(
-                    &harnesses[test.harness],
-                    &test.name,
-                    exec_args,
-                    timeout,
-                    &capture_directory,
-                )
-                .map(|mut outcome| {
-                    outcome.harness = test.harness;
-                    outcome
-                });
-                drop(token);
-                if let Ok(outcome) = &result {
-                    if !outcome.success || ctx.verbose {
-                        let _reporter = reporter.lock().unwrap();
-                        if outcome.killed {
-                            status!(
-                                "Killed",
-                                "{} {} after {:.3}s",
-                                harnesses[outcome.harness].name,
-                                outcome.name,
-                                outcome.elapsed.as_secs_f64(),
-                            );
-                        } else {
-                            let status_label = if outcome.success { "Passed" } else { "Failed" };
-                            status!(
-                                status_label,
-                                "{} {} in {:.3}s",
-                                harnesses[outcome.harness].name,
-                                outcome.name,
-                                outcome.elapsed.as_secs_f64(),
-                            );
-                        }
-                        if !outcome.success {
-                            io::Write::write_all(&mut io::stderr(), &outcome.stdout).ok();
-                            io::Write::write_all(&mut io::stderr(), &outcome.stderr).ok();
-                        }
-                    }
-                }
-                outcomes.lock().unwrap().push(TimedTestOutcome {
-                    harness: test.harness,
-                    start_ns: test_started_ns,
-                    end_ns: started.elapsed().as_nanos() as u64,
-                    outcome: result,
-                });
-            });
-        }
-    });
-    fs::remove_dir_all(&capture_directory).ok();
-    let mut failures = Vec::new();
-    let mut harness_tests: Vec<Vec<crate::report::Test>> =
-        (0..harnesses.len()).map(|_| Vec::new()).collect();
-    let mut harness_summaries = vec![crate::report::TestSummary::default(); harnesses.len()];
-    let mut harness_start_ns = vec![u64::MAX; harnesses.len()];
-    let mut harness_end_ns = vec![0u64; harnesses.len()];
-    let mut infrastructure_error = None;
-    for timed_outcome in outcomes.into_inner().unwrap() {
-        harness_start_ns[timed_outcome.harness] =
-            harness_start_ns[timed_outcome.harness].min(timed_outcome.start_ns);
-        harness_end_ns[timed_outcome.harness] =
-            harness_end_ns[timed_outcome.harness].max(timed_outcome.end_ns);
-        let outcome = match timed_outcome.outcome {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                if infrastructure_error.is_none() {
-                    infrastructure_error = Some(error);
-                }
-                continue;
-            }
-        };
-        let report_outcome = if outcome.killed {
-            harness_summaries[outcome.harness].killed += 1;
-            crate::report::TestStatus::Killed
-        } else if outcome.success {
-            harness_summaries[outcome.harness].passed += 1;
-            crate::report::TestStatus::Passed
-        } else {
-            harness_summaries[outcome.harness].failed += 1;
-            crate::report::TestStatus::Failed
-        };
-        let duration_ns = outcome.elapsed.as_nanos() as u64;
-        harness_tests[outcome.harness].push(crate::report::Test {
-            name: outcome.name.clone(),
-            outcome: report_outcome,
-            duration_ns,
-        });
-        if !outcome.success {
-            failures.push(format!(
-                "{} {}",
-                harnesses[outcome.harness].name, outcome.name
-            ));
-        }
-    }
-    for (index, harness) in harnesses.iter().enumerate() {
-        let test_harness = crate::report::TestHarness {
-            unit: ctx.report_unit_keys[harness.unit_id].clone(),
-            name: harness.name.clone(),
-            cache: crate::report::HarnessCache {
-                result: if harness.cache_bypassed {
-                    crate::report::UnitCacheResult::NotChecked
-                } else {
-                    crate::report::UnitCacheResult::Miss
-                },
-                action_key: harness.action_key.clone(),
-                bypassed: harness.cache_bypassed,
-            },
-            discovery_ns: harness.discovery_ns,
-            duration_ns: harness_end_ns[index]
-                .saturating_sub(harness_start_ns[index].min(harness_end_ns[index])),
-            summary: harness_summaries[index],
-            tests: std::mem::take(&mut harness_tests[index]),
-        };
-        ctx.report
-            .update(|report| report.test_harnesses.push(test_harness));
-    }
-    if let Some(error) = infrastructure_error {
-        return Err(error);
-    }
-    if failures.is_empty() {
-        Ok(test_count)
-    } else {
-        bail!("{} test(s) failed: {}", failures.len(), failures.join(", "))
-    }
-}
-
 #[cfg(test)]
 mod test_runner_tests {
-    use super::{matches_test_filters, run_test_case, TestHarness};
+    use crate::test_runner::{matches_test_filters, run_test_case, TestHarness};
     use regex::RegexSet;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -9630,15 +9313,10 @@ mod test_runner_tests {
 
     fn current_test_harness() -> TestHarness {
         TestHarness {
-            unit_id: 0,
             name: "corgi".to_string(),
             path: std::env::current_exe().unwrap(),
             cwd: std::env::current_dir().unwrap(),
             binary_environment: Vec::new(),
-            action_key: String::new(),
-            cache_bypassed: false,
-            discovery_ns: 0,
-            tests: Vec::new(),
         }
     }
 
@@ -10415,6 +10093,9 @@ struct SchedState {
 
 impl std::fmt::Display for ScheduleSummary {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.deferred != 0 {
+            write!(formatter, "{} deferred, ", self.deferred)?;
+        }
         write!(
             formatter,
             "{} executed, {} downloaded, {} cached, {} cancelled, {} skipped",
@@ -10625,7 +10306,9 @@ fn schedule(
         match res {
             Ok(ur) => {
                 let _ = phase_slots[idx].set(ur.phases);
-                let verb = if ur.cached {
+                let verb = if ur.deferred() {
+                    "Deferred"
+                } else if ur.cached {
                     "Cached"
                 } else if matches!(ctx.units[idx].kind, Kind::Bsr | Kind::TestRun) {
                     "Ran"
@@ -10642,6 +10325,8 @@ fn schedule(
                     } else {
                         st.summary.cached += 1;
                     }
+                } else if ur.deferred() {
+                    st.summary.deferred += 1;
                 } else {
                     st.summary.executed += 1;
                 }
@@ -10666,7 +10351,7 @@ fn schedule(
                         }
                     }
                 }
-                let executed = !ur.cached;
+                let executed = !ur.cached && !ur.deferred();
                 let _ = results[idx].set(ur);
                 if executed {
                     if let Some(publish) = publish {
@@ -11103,7 +10788,11 @@ fn schedule(
                     });
                 }
                 report.units[index].outcome = crate::report::UnitOutcome {
-                    status: crate::report::UnitStatus::Success,
+                    status: if result.deferred() {
+                        crate::report::UnitStatus::Deferred
+                    } else {
+                        crate::report::UnitStatus::Success
+                    },
                     message: None,
                 };
                 report.units[index].outputs = result
@@ -11361,6 +11050,22 @@ fn run_unit(
         if matches!(candidate.resolution, KeyResolution::RegistryStatic) {
             record_resolved_action(ctx, idx, candidate)?;
         }
+    }
+    // The normal cache lookup above can prune the entire harness build.
+    // Only a miss needs a shard. Never persist this as a completed action.
+    if matches!(&execution_spec, ActionSpec::TestRun(spec) if spec.deferred.is_some()) {
+        let dep_digests = compute_dep_digests(ctx, idx, &|dep| results[dep].get(), &|_| None)
+            .context("missing deferred test dependency")?;
+        return Ok(UnitResult {
+            action: candidate.context("test execution identity missing")?,
+            cached: false,
+            res: ActionResult {
+                dep_digests,
+                ..Default::default()
+            },
+            main: None,
+            phases: Default::default(),
+        });
     }
     let mut result = match ctx.units[idx].kind {
         Kind::TestRun => run_test_action(

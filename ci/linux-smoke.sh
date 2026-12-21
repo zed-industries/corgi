@@ -291,6 +291,12 @@ cat > "$windows_fixture/src/lib.rs" <<'EOF'
 pub fn check_answer(value: i32) {
     assert_eq!(value, 42);
 }
+
+#[test]
+fn runs_in_package_directory() {
+    assert!(std::path::Path::new("Cargo.toml").is_file());
+    assert_eq!(std::env::consts::OS, "windows");
+}
 EOF
 cat > "$windows_fixture/src/main.rs" <<'EOF'
 unsafe extern "C" {
@@ -316,6 +322,15 @@ for win_target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
       --target-dir "$temp_root/windows-target")
   done
 done
+if [[ -n "${CORGI_WINDOWS_SMOKE_DIR:-}" ]]; then
+  win_target=x86_64-pc-windows-msvc
+  "$self_bin" build --locked --bin corgi --target "$win_target" --target-dir "$self_target"
+  "$self_bin" test -C "$windows_fixture" --locked --lib --target "$win_target" \
+    --export-tests "$temp_root/shards" --force
+  mkdir -p "$CORGI_WINDOWS_SMOKE_DIR"
+  cp "$self_target/$win_target/debug/corgi.exe" "$windows_fixture/Cargo.toml" \
+    "$temp_root/shards/1.tar.zst" "$CORGI_WINDOWS_SMOKE_DIR/"
+fi
 if compgen -G "$CORGI_STORE/tools/xwin-*" >/dev/null; then
   echo "Windows build did not reuse the preinstalled SDK" >&2
   exit 1

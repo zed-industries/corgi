@@ -1,35 +1,89 @@
+mod test_runner;
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    use clap::Parser;
+    #[derive(Parser)]
+    #[command(name = "corgi", version)]
+    enum Runner {
+        /// Run a trusted shard in a matching workspace checkout
+        Test {
+            #[arg(long)]
+            import_tests: std::path::PathBuf,
+            #[arg(long)]
+            results: std::path::PathBuf,
+            #[arg(short = 'C', long, default_value = ".")]
+            dir: std::path::PathBuf,
+        },
+    }
+    let Runner::Test {
+        import_tests,
+        results,
+        dir,
+    } = Runner::parse();
+    test_runner::run_archive(&dir, &import_tests, &results)
+}
+
+#[cfg(not(windows))]
 mod audit;
+#[cfg(not(windows))]
 mod build;
+#[cfg(not(windows))]
 mod cli;
+#[cfg(not(windows))]
 mod config;
+#[cfg(not(windows))]
 mod libclang;
+#[cfg(not(windows))]
 mod libraries;
+#[cfg(not(windows))]
 mod macos;
+#[cfg(not(windows))]
 mod meta;
+#[cfg(not(windows))]
 mod native_toolchain;
+#[cfg(not(windows))]
 mod out_dir_archive;
+#[cfg(not(windows))]
 mod pkg_config;
+#[cfg(not(windows))]
 mod platform;
+#[cfg(not(windows))]
 mod remote;
+#[cfg(not(windows))]
 mod report;
+#[cfg(not(windows))]
 mod sandbox;
+#[cfg(not(windows))]
 mod self_update;
+#[cfg(not(windows))]
 mod store;
+#[cfg(not(windows))]
 mod store_limits;
+#[cfg(not(windows))]
 mod windows;
+#[cfg(not(windows))]
 mod zig;
 
+#[cfg(not(windows))]
 use anyhow::Result;
+#[cfg(not(windows))]
 use clap::{CommandFactory, Parser};
 
 /// Exact Xcode build from which CI packages the Metal compiler.
 pub const METAL_XCODE_BUILD: &str = "16A242d";
 
 /// Select an alternate curl executable without changing its arguments.
+#[cfg(not(windows))]
 fn curl() -> std::process::Command {
     std::process::Command::new(std::env::var_os("CORGI_CURL").unwrap_or_else(|| "curl".into()))
 }
 
+#[cfg(not(windows))]
 impl From<cli::TargetSelectionArgs> for build::TargetSelection {
     fn from(args: cli::TargetSelectionArgs) -> Self {
         Self {
@@ -47,6 +101,7 @@ impl From<cli::TargetSelectionArgs> for build::TargetSelection {
     }
 }
 
+#[cfg(not(windows))]
 fn main() {
     if let Err(e) = real_main() {
         if let Some(exit) = e.downcast_ref::<build::RunExit>() {
@@ -57,6 +112,7 @@ fn main() {
     }
 }
 
+#[cfg(not(windows))]
 fn real_main() -> Result<()> {
     let argv: Vec<_> = std::env::args_os().collect();
     if sandbox::linux::is_sandbox_invocation(&argv) {
@@ -117,6 +173,11 @@ fn real_main() -> Result<()> {
         cli::Cli::command().print_help()?;
         return Ok(());
     };
+    if let cli::Command::Test(args) = &command {
+        if let (Some(archive), Some(results)) = (&args.import_tests, &args.results) {
+            return test_runner::run_archive(&dir, archive, results);
+        }
+    }
     let configured_cache = remote::configured_cache(&dir)?;
     if let cli::Command::Cache {
         command: cli::CacheCommand::Setup,
@@ -176,6 +237,18 @@ fn real_main() -> Result<()> {
         command => {
             let store =
                 store::Store::new(store_root)?.with_limits(store_limits::StoreLimits::from_env()?);
+            let test_export = match &command {
+                cli::Command::Test(args) => {
+                    args.export_tests
+                        .as_ref()
+                        .map(|directory| build::TestExport {
+                            directory: directory.clone(),
+                            shards: args.shards.unwrap_or(std::num::NonZeroUsize::MIN),
+                            environment: args.test_environment.clone(),
+                        })
+                }
+                _ => None,
+            };
             let run_build = |store: store::Store,
                              args: cli::BuildArgs,
                              workspace: bool,
@@ -255,6 +328,7 @@ fn real_main() -> Result<()> {
                         locked: args.locked,
                         json: args.message_format == cli::MessageFormat::Json,
                         no_run,
+                        test_export,
                         force_tests,
                         test_timeout,
                         test_filters,
@@ -378,6 +452,14 @@ fn real_main() -> Result<()> {
                 cli::Command::Cache {
                     command: cli::CacheCommand::Upload(args),
                 } => build::upload_pending(store, configured_cache, &args.files),
+                cli::Command::Cache {
+                    command:
+                        cli::CacheCommand::ImportTestResults {
+                            plan,
+                            files,
+                            upload,
+                        },
+                } => build::import_test_results(store, configured_cache, &plan, &files, upload),
                 cli::Command::Audit(_) | cli::Command::Pin | cli::Command::Cache { .. } => {
                     unreachable!()
                 }

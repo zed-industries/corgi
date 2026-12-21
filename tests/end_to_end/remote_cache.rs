@@ -624,6 +624,76 @@ fn evictable_cache_bytes(store: &Path) -> u64 {
 }
 
 #[test]
+fn deferred_tests_publish_only_completed_actions_without_executables() {
+    let fixture = Fixture::new("deferred-remote");
+    fixture.write(
+        "tests/smoke.rs",
+        "#[test] fn passes() { assert_eq!(dependency::value(), 42); }\n",
+    );
+    fixture.write(
+        "corgi.toml",
+        &format!(
+            "[cache]\nread-url = \"{}/read\"\nmax-executable-bytes = 0\n",
+            fixture.remote.url
+        ),
+    );
+    fixture.run(&[
+        "test",
+        "--test",
+        "smoke",
+        "--export-tests",
+        "cold",
+        "--upload",
+    ]);
+    {
+        let objects = fixture.remote.objects.lock().unwrap();
+        for (_, bytes) in objects
+            .bytes
+            .iter()
+            .filter(|(path, _)| path.contains("/actions/"))
+        {
+            let record: Value = serde_json::from_slice(bytes).unwrap();
+            assert_ne!(record["spec"]["action"], "test_run");
+            assert_ne!(record["spec"]["kind"], "compile-test");
+        }
+    }
+    fixture.run(&[
+        "test",
+        "--import-tests",
+        "cold/1.tar.zst",
+        "--results",
+        "receipt.json",
+    ]);
+    fixture.run(&[
+        "cache",
+        "import-test-results",
+        "--plan",
+        "cold/plan.json",
+        "receipt.json",
+        "--upload",
+    ]);
+    let (_, record) = fixture.remote.record(|r| r["spec"]["action"] == "test_run");
+    assert_eq!(record["result"]["test_result"]["test_count"], 1);
+    assert!(record["blobs"].as_array().unwrap().is_empty());
+    fixture.clear_results();
+    // Hold the compiler until the remote test hit cuts off its prerequisites.
+    let key = record["action_key"].as_str().unwrap();
+    fs::remove_file(fixture.release_path()).unwrap();
+    symlink(
+        fixture
+            .store
+            .join("cache")
+            .join(&key[..2])
+            .join(format!("{key}.json")),
+        fixture.release_path(),
+    )
+    .unwrap();
+    let output = fixture.run(&["test", "--test", "smoke", "--export-tests", "warm"]);
+    assert!(output.contains("0 shards, 1 cached harnesses"), "{output}");
+    assert!(!fixture.workspace.join("warm/1.tar.zst").exists());
+}
+
+#[test]
 fn max_executable_bytes_skips_oversized_executables_but_publishes_libs_and_test_runs() {
     let fixture = Fixture::new("remote-exe-cap");
     fixture.write(

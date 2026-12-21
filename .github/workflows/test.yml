@@ -148,4 +148,30 @@ jobs:
       - name: Run Linux unit tests on Namespace
         run: ./target/debug/corgi test --bin corgi
       - name: Self-host and compile C in the sandbox on Namespace
+        env:
+          CORGI_WINDOWS_SMOKE_DIR: ${{ runner.temp }}/windows-smoke
         run: bash ci/linux-smoke.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke
+          path: ${{ runner.temp }}/windows-smoke
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-smoke:
+    needs: linux-smoke
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-smoke
+      - name: Execute a Linux-built Windows shard without a Rust toolchain
+        run: |
+          $env:PATH = "$env:SystemRoot\System32"
+          .\corgi.exe test --import-tests 1.tar.zst --results results.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $results = Get-Content -Raw results.json | ConvertFrom-Json
+          if ($results.harnesses.Count -ne 1 -or $results.harnesses[0].passed -ne 1) {
+            throw "Expected one passing Windows test"
+          }

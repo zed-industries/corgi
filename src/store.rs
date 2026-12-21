@@ -144,9 +144,7 @@ pub(crate) struct ReadSetManifestEntry {
     pub files: Vec<(String, String)>,
 }
 
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+pub(crate) use crate::hex;
 
 pub fn sha256_hex(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
