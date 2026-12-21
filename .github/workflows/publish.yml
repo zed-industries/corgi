@@ -43,8 +43,10 @@ jobs:
       - name: Prepare GitHub-hosted Linux sandbox environment
         if: runner.environment == 'github-hosted'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y zstd
+          if ! command -v zstd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y zstd
+          fi
           # Ubuntu 24.04's AppArmor policy blocks unprivileged user namespaces.
           # This runner is ephemeral; Corgi's Linux sandbox requires user namespaces.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -88,6 +90,10 @@ jobs:
           printf 'CORGI_LLVM_TOOLS_SHA256=%s\n' "$digest" >> "$GITHUB_ENV"
 
       - name: Build Corgi
+        # This one-shot bootstrap is not the self-hosted release binary.
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
         run: |
           rustup set profile minimal
           cargo build --locked
