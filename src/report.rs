@@ -23,6 +23,8 @@ pub struct Report {
     pub run: Run,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub stages: BTreeMap<String, StageTiming>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actions: Option<ScheduleSummary>,
     pub cache: CacheSummary,
     pub counters: Counters,
     pub units: Vec<Unit>,
@@ -38,6 +40,7 @@ impl Report {
             schema_version: SCHEMA_VERSION,
             run,
             stages: BTreeMap::new(),
+            actions: None,
             cache: CacheSummary::default(),
             counters: Counters::default(),
             units: Vec::new(),
@@ -46,6 +49,47 @@ impl Report {
             execution: None,
         }
     }
+
+    fn stage_ns(&self, name: &str) -> u64 {
+        self.stages
+            .get(name)
+            .map(|stage| stage.end_ns.saturating_sub(stage.start_ns))
+            .unwrap_or_default()
+    }
+
+    fn build_ns(&self) -> u64 {
+        ["setup", "plan", "prepare", "build", "export"]
+            .into_iter()
+            .map(|name| self.stage_ns(name))
+            .sum()
+    }
+
+    // CI logs may be public. Never serialize the full command, environment,
+    // workspace, diagnostics, or individual action inputs here.
+    fn log_metrics(&self) {
+        let summary = serde_json::json!({
+            "version": self.run.tool.corgi_version,
+            "command": self.run.command.name,
+            "target": self.run.command.target.as_ref().unwrap_or(&self.run.tool.host),
+            "profile": self.run.command.profile,
+            "outcome": self.run.outcome.status,
+            "duration_ns": self.run.duration_ns,
+            "build_ns": self.build_ns(),
+            "test_ns": self.stage_ns("test"),
+            "actions": self.actions,
+            "cache": self.cache,
+        });
+        let _ = writeln!(std::io::stderr().lock(), "corgi-metrics-v1 {summary}");
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct ScheduleSummary {
+    pub executed: usize,
+    pub cached: usize,
+    pub downloaded: usize,
+    pub cancelled: usize,
+    pub skipped: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -527,6 +571,9 @@ impl Recorder {
         let duration_ns = self.elapsed_ns();
         let mut report = self.report.lock().unwrap().clone();
         report.run.duration_ns = duration_ns;
+        if std::env::var_os("CORGI_LOG_METRICS").is_some_and(|value| value == "1") {
+            report.log_metrics();
+        }
         let parent = path
             .parent()
             .context("timing report path has no parent directory")?;
@@ -586,17 +633,6 @@ fn escape_html(value: &str) -> String {
 const RUNS_CSV_HEADER: &str = "schema_version,run_id,started_at_unix_ns,workspace_root,command,profile,target,corgi_version,rustc_version,outcome,failure_stage,total_ns,build_ns,execute_ns,test_ns,plan_cache_result,workspace_hits,workspace_misses,dependency_hits,dependency_misses,test_result_hits,test_result_misses";
 
 pub fn append_run(store_root: &Path, report: &Report) -> Result<()> {
-    let stage_duration = |name: &str| {
-        report
-            .stages
-            .get(name)
-            .map(|stage| stage.end_ns.saturating_sub(stage.start_ns))
-            .unwrap_or_default()
-    };
-    let build_ns = ["setup", "plan", "prepare", "build", "export"]
-        .into_iter()
-        .map(stage_duration)
-        .sum::<u64>();
     let outcome = match report.run.outcome.status {
         RunStatus::Success => "success",
         RunStatus::Failed => "failed",
@@ -628,9 +664,9 @@ pub fn append_run(store_root: &Path, report: &Report) -> Result<()> {
         outcome.to_string(),
         report.run.outcome.stage.clone().unwrap_or_default(),
         report.run.duration_ns.to_string(),
-        build_ns.to_string(),
-        stage_duration("execute").to_string(),
-        stage_duration("test").to_string(),
+        report.build_ns().to_string(),
+        report.stage_ns("execute").to_string(),
+        report.stage_ns("test").to_string(),
         plan_cache_result.to_string(),
         report.cache.artifacts.workspace.hits.to_string(),
         report.cache.artifacts.workspace.misses.to_string(),

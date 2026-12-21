@@ -1,7 +1,7 @@
 use crate::meta::{self, Metadata, Package, Target};
 use crate::native_toolchain::{NativeToolchain, SuppliedRust, ToolchainSource};
 use crate::platform::executable_name;
-use crate::report::UnitKeyResolution as KeyResolution;
+use crate::report::{ScheduleSummary, UnitKeyResolution as KeyResolution};
 use crate::sandbox::linux::{host_runtime_paths, setup_linux_sandbox};
 use crate::sandbox::macos::{check_macos_sandbox, setup_macos_sandbox};
 use crate::sandbox::Sandbox;
@@ -10432,15 +10432,6 @@ struct SchedState {
     summary: ScheduleSummary,
 }
 
-#[derive(Default)]
-struct ScheduleSummary {
-    executed: usize,
-    cached: usize,
-    downloaded: usize,
-    cancelled: usize,
-    skipped: usize,
-}
-
 impl std::fmt::Display for ScheduleSummary {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -11092,6 +11083,7 @@ fn schedule(
         .filter(|&index| !st.started[index] && results[index].get().is_none())
         .count();
     ctx.report.update(|report| {
+        report.actions = Some(st.summary);
         for index in 0..n {
             let end = t_end[index].load(Relaxed);
             if end > 0 {

@@ -4548,12 +4548,24 @@ fn cached_tests_report_the_test_count_and_no_cache_runs_them_again() {
             .args(arguments)
             .env("CORGI_STORE", &store)
             .env("CORGI_TEST_MARKER", &marker)
+            .env("CORGI_LOG_METRICS", "1")
             .output()
             .expect("failed to invoke corgi test")
+    };
+    let metrics = |output: &Output| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut lines = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("corgi-metrics-v1 "));
+        let summary: serde_json::Value =
+            serde_json::from_str(lines.next().expect("run metrics")).unwrap();
+        assert!(lines.next().is_none());
+        summary
     };
 
     let initial = invoke(&[]);
     assert_success(&initial, "initial corgi test");
+    assert!(metrics(&initial)["actions"]["executed"].as_u64().unwrap() > 0);
     assert!(
         String::from_utf8_lossy(&initial.stderr).contains("Running 1 tests")
             && String::from_utf8_lossy(&initial.stderr).contains("1 tests passed in"),
@@ -4564,6 +4576,15 @@ fn cached_tests_report_the_test_count_and_no_cache_runs_them_again() {
     fs::remove_file(&marker).unwrap();
     let cached = invoke(&[]);
     assert_success(&cached, "cached corgi test");
+    let summary = metrics(&cached);
+    assert_eq!(summary["command"], "test");
+    assert_eq!(summary["outcome"], "success");
+    assert_eq!(summary["actions"]["executed"], 0);
+    assert_eq!(summary["actions"]["downloaded"], 0);
+    assert!(summary["actions"]["cached"].as_u64().unwrap() > 0);
+    assert!(summary["actions"]["skipped"].as_u64().unwrap() > 0);
+    assert_eq!(summary["cache"]["test_results"]["hits"], 1);
+    assert!(!summary.to_string().contains(&directory.package_name));
     assert!(
         String::from_utf8_lossy(&cached.stderr).contains("1 tests passed (cached)"),
         "{}",
