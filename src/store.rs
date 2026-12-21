@@ -974,7 +974,28 @@ impl Store {
             .unwrap()
             .join(format!(".corgi-tmp-{}", std::process::id()));
         let source = staged.map_or_else(|| self.cache_path(hash), Path::to_owned);
-        fs::copy(source, &tmp)?;
+        if cfg!(target_os = "linux") && executable {
+            // A sibling fork can inherit fs::copy's writer until exec, even
+            // after rename, leaving the harness busy (ETXTBSY). Only the
+            // copy process may open the staging inode for writing.
+            let output = std::process::Command::new("cp")
+                .arg("--")
+                .arg(&source)
+                .arg(&tmp)
+                .output()
+                .with_context(|| format!("starting cp to stage {}", dest.display()))?;
+            if !output.status.success() {
+                fs::remove_file(&tmp).ok();
+                return Err(anyhow!(
+                    "staging {} with cp ({}): {}",
+                    dest.display(),
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+        } else {
+            fs::copy(source, &tmp)?;
+        }
         if executable {
             use std::os::unix::fs::PermissionsExt;
             let mut perms = fs::metadata(&tmp)?.permissions();
@@ -1588,6 +1609,85 @@ mod manifest_publication_tests {
             })
             .unwrap();
         assert_eq!(fs::read(&cas_path).unwrap(), payload);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn executable_export_keeps_writers_out_of_the_forking_process() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let fixture = TestStore::new();
+        let store = &fixture.store;
+        let destination = store.root.join("harness");
+        let hash = store.insert_bytes(&vec![42; 256 * 1024]).unwrap();
+
+        // Substitute a small pipe for the staging inode. Once the first byte
+        // arrives the copy cannot finish until we drain it, so a concurrent
+        // fork would inherit any writer in this process, even with O_CLOEXEC.
+        let staging = store
+            .root
+            .join(format!(".corgi-tmp-{}", std::process::id()));
+        let path = std::ffi::CString::new(staging.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let pipe = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&staging)
+            .unwrap();
+        let pipe_metadata = pipe.metadata().unwrap();
+        let fd = pipe.as_raw_fd();
+        assert!(unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, 4096) } > 0);
+        std::thread::scope(|scope| {
+            let export = scope.spawn(|| store.export(&hash, &destination, true));
+            let mut event = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert_eq!(unsafe { libc::poll(&mut event, 1, 10000) }, 1);
+            assert_eq!(event.revents, libc::POLLIN);
+            let handles = fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter_map(|entry| fs::metadata(entry.path()).ok())
+                .filter(|metadata| {
+                    metadata.dev() == pipe_metadata.dev() && metadata.ino() == pipe_metadata.ino()
+                })
+                .count();
+            drop(pipe); // Break the blocked copy before joining the worker.
+            export.join().unwrap().unwrap_err();
+            assert_eq!(handles, 1, "only the test reader should be open in Corgi");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn executable_export_replaces_a_busy_harness_without_waiting_for_its_writer() {
+        use std::process::{Command, Stdio};
+
+        let fixture = TestStore::new();
+        let store = &fixture.store;
+        let harness = store.root.join("harness");
+        let original = store.insert_bytes(b"#!/bin/sh\nexit 1\n").unwrap();
+        store.export(&original, &harness, true).unwrap();
+
+        // Retain a writable descriptor in a sibling until we close its stdin.
+        let writer = fs::File::options().write(true).open(&harness).unwrap();
+        let mut sibling = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(writer)
+            .spawn()
+            .unwrap();
+        let list = || Command::new(&harness).arg("--list").status();
+        assert_eq!(
+            list().unwrap_err().kind(),
+            std::io::ErrorKind::ExecutableFileBusy
+        );
+        let replacement = store.insert_bytes(b"#!/bin/sh\nexit 0\n").unwrap();
+        store.export(&replacement, &harness, true).unwrap();
+        assert!(list().unwrap().success());
+        assert!(sibling.wait().unwrap().success());
     }
 
     #[cfg(target_os = "linux")]
