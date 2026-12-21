@@ -190,6 +190,9 @@ struct OutputFile {
     name: String,
     hash: String,
     exe: bool,
+    // Uncached test executables may be gone by the time the report is written.
+    #[serde(skip)]
+    compiled_bytes: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1898,8 +1901,7 @@ enum CachePolicy {
     Use,
     Refresh,
     Bypass,
-    /// A terminal binary has no downstream consumers. Keep its validated
-    /// compiler outputs here only until the normal root export step.
+    /// Keep validated compiler outputs only until export or test execution.
     ExportOnly(PathBuf),
 }
 
@@ -1916,13 +1918,6 @@ impl CachePolicy {
         match self {
             Self::ExportOnly(path) => Some(path),
             Self::Use | Self::Refresh | Self::Bypass => None,
-        }
-    }
-
-    fn output_path(&self, store: &Store, output: &OutputFile) -> PathBuf {
-        match self.export_directory() {
-            Some(directory) => directory.join(&output.name),
-            None => store.cache_path(&output.hash),
         }
     }
 }
@@ -2564,9 +2559,10 @@ fn compute_action_plans(ctx: &Ctx, export_only: Option<&Path>) -> Result<Vec<Act
             // CARGO_BIN_EXE dependencies must remain available to the harness.
             if let Some(directory) = export_only {
                 let unit = &ctx.units[index];
-                if unit.is_root
-                    && matches!(unit.kind, Kind::Bin)
-                    && reverse_dependencies[index].is_empty()
+                if matches!(unit.kind, Kind::Test)
+                    || (unit.is_root
+                        && matches!(unit.kind, Kind::Bin)
+                        && reverse_dependencies[index].is_empty())
                 {
                     plan.cache_policy = CachePolicy::ExportOnly(directory.join(index.to_string()));
                 }
@@ -6063,6 +6059,9 @@ pub fn build(store: Store, dir: &Path, mut opts: BuildOpts) -> Result<()> {
     recorder.update(|report| report.run.outcome.stage = Some("setup".to_string()));
     let json = opts.json;
     let limits = store.limits();
+    // A CI snapshot may predate the free-space policy. Cleanup after a failed
+    // build alone cannot repair it because only successful builds publish.
+    crate::store_limits::enforce(&store)?;
     let mut result = build_inner(store, dir, opts, host_platform, Arc::clone(&recorder));
     if json {
         // Keep the build's own error, and still record the run, if stdout is gone.
@@ -9171,6 +9170,14 @@ fn run_test_action(
         compiled.main.as_ref().context("test executable missing")?,
         &compiled.res,
     )?;
+    if let Some(directory) = ctx.action_plans[harness_index]
+        .cache_policy
+        .export_directory()
+    {
+        // The test runs from target/. Don't hold every harness on the store
+        // filesystem until the entire workspace has finished testing.
+        fs::remove_dir_all(directory).context("removing staged test executable")?;
+    }
     for dependency in &unit.deps {
         if dependency.role == DependencyRole::BinaryExecutable {
             let result = results[dependency.unit]
@@ -11113,13 +11120,11 @@ fn schedule(
                     .map(|output| crate::report::Output {
                         name: output.name.clone(),
                         hash: output.hash.clone(),
-                        bytes: fs::metadata(
-                            ctx.action_plans[index]
-                                .cache_policy
-                                .output_path(&ctx.store, output),
-                        )
-                        .map(|metadata| metadata.len())
-                        .unwrap_or(0),
+                        bytes: output.compiled_bytes.unwrap_or_else(|| {
+                            fs::metadata(ctx.store.cache_path(&output.hash))
+                                .map(|metadata| metadata.len())
+                                .unwrap_or(0)
+                        }),
                     })
                     .collect();
             }
@@ -13041,7 +13046,8 @@ fn compile(
         if incr_action && debug_directory.is_some() && is_debug_object(&name) {
             crate::store::detach_incremental_object(&p)?;
         }
-        phases.ingest_bytes += fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        let bytes = fs::metadata(&p)?.len();
+        phases.ingest_bytes += bytes;
         // Location-leak tripwire: artifacts must be location-free to be
         // shared across checkouts. Any channel that bakes the workspace
         // path into an output (env!, proc-macro env reads, cwd
@@ -13063,7 +13069,12 @@ location-free — resolve paths at runtime instead of baking them in at build ti
                 ctx.workspace_root
             );
         }
-        outputs.push(OutputFile { name, hash, exe });
+        outputs.push(OutputFile {
+            name,
+            hash,
+            exe,
+            compiled_bytes: Some(bytes),
+        });
     }
     if let Some(directory) = plan.cache_policy.export_directory() {
         fs::create_dir_all(directory.parent().context("missing export parent")?)?;
@@ -13113,9 +13124,8 @@ location-free — resolve paths at runtime instead of baking them in at build ti
         race.commit_local()?;
     }
     record_resolved_action(ctx, uidx, &action)?;
-    if plan.cache_policy.export_directory().is_some() {
-        return finish_compile(plan, action, false, res, phases);
-    }
+    // The read set identifies an unchanged test run even if its executable
+    // isn't cached. Without it a warm result would still require relinking.
     let mut manifest_spec = action.spec.clone();
     if let Some(read_set) = manifest_spec.local_read_set_mut() {
         let files = std::mem::take(read_set);
@@ -13127,7 +13137,9 @@ location-free — resolve paths at runtime instead of baking them in at build ti
             &crate::store::ReadSetManifestEntry { files },
         )?;
     }
-    ctx.materialize_action(uidx, key, &res)?;
+    if plan.cache_policy.export_directory().is_none() {
+        ctx.materialize_action(uidx, key, &res)?;
+    }
     phases.finish_ns = t_finish.elapsed().as_nanos() as u64;
     finish_compile(plan, action, false, res, phases)
 }

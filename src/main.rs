@@ -198,8 +198,9 @@ fn real_main() -> Result<()> {
                     "--no-export is supported by `corgi build` only"
                 );
                 anyhow::ensure!(
-                    !args.no_cache_binaries || matches!(mode, build::Mode::Build),
-                    "--no-cache-binaries is supported by `corgi build` only"
+                    !args.no_cache_binaries
+                        || matches!(mode, build::Mode::Build | build::Mode::Test),
+                    "--no-cache-binaries is supported by `corgi build` and `corgi test` only"
                 );
                 anyhow::ensure!(
                     !args.no_export || args.message_format == cli::MessageFormat::Human,
