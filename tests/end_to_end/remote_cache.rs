@@ -554,11 +554,13 @@ fn flaky() {
 }
 "#,
     );
-    // Force pressure in this isolated store without filling the test machine's disk.
+    // The mounted disk has plenty of space, but its contents exceed this
+    // isolated store's snapshot budget before and after the build.
     let output = fixture
         .command(&["test", "--test", "flaky"])
         .env("CORGI_TEST_BLOB", &blob)
-        .env("CORGI_STORE_MIN_FREE_SPACE", u64::MAX.to_string())
+        .env("CORGI_STORE_MIN_FREE_SPACE", "1")
+        .env("CORGI_STORE_SNAPSHOT_BUDGET", "2")
         .output()
         .unwrap();
     assert_failure(&output, "failing test under disk pressure");
