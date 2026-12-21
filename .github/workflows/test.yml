@@ -9,18 +9,22 @@ permissions:
   contents: read
 
 jobs:
-  # Balance time rather than case counts: the suffix splits the expensive
-  # remote_cache:: fixtures, and its complement covers future test names.
+  # Balance cold fixture setup rather than case counts. Each suffix group
+  # gets four remote_cache:: tests; the last also catches new suffixes.
   macos:
-    name: macOS · shard ${{ matrix.shard }}/2
+    name: macOS · shard ${{ matrix.shard }}/4
     strategy:
       fail-fast: false
       matrix:
         include:
           - shard: 1
-            filter: '[a-k]$'
+            filter: 's$'
           - shard: 2
-            filter: '[^a-k]$'
+            filter: 'e$'
+          - shard: 3
+            filter: '[dgk]$'
+          - shard: 4
+            filter: '[^degks]$'
     runs-on:
       - namespace-profile-mac-ex;overrides.cache-tag=corgi-macos
     timeout-minutes: 45
