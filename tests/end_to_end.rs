@@ -4082,17 +4082,18 @@ fn test_harness_links_native_libraries_from_transitive_build_scripts() {
     // Keep the archive out of the rlib so only the final link can resolve it.
     fs::write(
         workspace.join("leaf/build.rs"),
-        r#"use std::{env, fs, path::PathBuf, process::Command};
+        r##"use std::{env, fs, path::PathBuf, process::Command};
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    fs::write(out.join("answer.c"), "int native_answer(void) { return 42; }").unwrap();
-    assert!(Command::new(env::var_os("CC").unwrap()).current_dir(&out)
-        .args(["-c", "answer.c", "-o", "answer.o"]).status().unwrap().success());
-    assert!(Command::new(env::var_os("AR").unwrap()).current_dir(&out)
-        .args(["crs", "libanswer.a", "answer.o"]).status().unwrap().success());
+    // The supplied Linux toolchain exposes RUSTC but not a standalone archiver.
+    fs::write(out.join("answer.rs"),
+        "#[no_mangle] pub extern \"C\" fn native_answer() -> i32 { 42 }").unwrap();
+    assert!(Command::new(env::var_os("RUSTC").unwrap()).current_dir(&out)
+        .args(["--crate-type=staticlib", "answer.rs", "-o", "libanswer.a"])
+        .status().unwrap().success());
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static:-bundle=answer");
-}"#,
+}"##,
     )
     .unwrap();
     run_corgi(workspace, "test", ["--lib", "--force"]);
