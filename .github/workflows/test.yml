@@ -87,11 +87,12 @@ jobs:
         if: matrix.shard == 1
         run: ./target/debug/corgi test --bin corgi --pending-uploads "$RUNNER_TEMP/unit.json"
       - name: Prepare the shared fixture toolchain
-        # Use an unpinned workspace outside the checkout, just like the tests.
-        # Otherwise concurrent cold builds all unpack the same tools.
+        # Corgi puts its pinned rustc first on the test harness's PATH.
+        # A fetch outside the harness would otherwise use the runner's Rust.
         run: |
           fixture=$(mktemp -d "$RUNNER_TEMP/fixture.XXXXXX")
           cp -R tests/fixtures/cfg-checking "$fixture/workspace"
+          cp rust-toolchain.toml "$fixture/workspace/"
           export CORGI_STORE="$fixture/store"
           CORGI_CURL="$PWD/tests/support/cached-curl.py" ./target/debug/corgi fetch -C "$fixture/workspace"
           echo "CORGI_TEST_SHARED_STORE=$CORGI_STORE" >> "$GITHUB_ENV"
