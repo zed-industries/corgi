@@ -1094,6 +1094,147 @@ fn build_tests_json_reports_exported_harness() {
 }
 
 #[test]
+fn export_tests_defers_execution_and_only_ships_cache_misses() {
+    let directory = TestDirectory::new("export-tests");
+    let workspace = &directory.path;
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir(workspace.join("tests")).unwrap();
+    fs::copy("rust-toolchain.toml", workspace.join("rust-toolchain.toml")).unwrap();
+    fs::write(workspace.join("corgi.toml"), "").unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(workspace.join("src/main.rs"), "fn main() {}").unwrap();
+    fs::write(
+        workspace.join("src/lib.rs"),
+        r#"
+        #[test] fn unit() { std::fs::write("ran", "yes").unwrap(); }
+        #[test] #[ignore] fn skipped() { panic!() }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("tests/sample.rs"),
+        r#"
+        #[test] fn helper() {
+            let path = std::env::var_os("CARGO_BIN_EXE_sample").unwrap();
+            assert_eq!(std::fs::canonicalize(env!("CARGO_BIN_EXE_sample")).unwrap(), path);
+            assert!(std::process::Command::new(path).status().unwrap().success());
+        }
+    "#,
+    )
+    .unwrap();
+    let invoke = |args: &[&str]| {
+        corgi_command()
+            .current_dir(workspace)
+            .env("CORGI_STORE", directory.fallback_store_path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let run = |args: &[&str]| {
+        assert_success(&invoke(args), &format!("corgi {args:?}"));
+    };
+    let export = |dir: &str| run(&["test", "--export-tests", dir, "--shards", "2"]);
+    // The archive must include staged harnesses even when the store only
+    // retains their read sets and eventual test results.
+    run(&[
+        "test",
+        "--no-cache-binaries",
+        "--export-tests",
+        "cold",
+        "--shards",
+        "2",
+    ]);
+    assert!(!workspace.join("ran").exists());
+    export("unconfirmed");
+    assert!(workspace.join("unconfirmed/2.tar.zst").exists());
+    let mut truncated = fs::read(workspace.join("cold/1.tar.zst")).unwrap();
+    truncated.truncate(truncated.len() / 2);
+    fs::write(workspace.join("truncated.tar.zst"), truncated).unwrap();
+    assert!(!invoke(&[
+        "test",
+        "--import-tests",
+        "truncated.tar.zst",
+        "--results",
+        "truncated.json"
+    ])
+    .status
+    .success());
+    assert!(!workspace.join("truncated.json").exists());
+    for index in 1..=2 {
+        run(&[
+            "test",
+            "--import-tests",
+            &format!("cold/{index}.tar.zst"),
+            "--results",
+            &format!("{index}.json"),
+        ]);
+    }
+    assert!(workspace.join("ran").exists());
+    for (plan, files) in [
+        ("cold/plan.json", &["1.json"][..]),
+        ("cold/plan.json", &["1.json", "1.json"]),
+        ("unconfirmed/plan.json", &["1.json", "2.json"]),
+    ] {
+        let mut args = vec!["cache", "import-test-results", "--plan", plan];
+        args.extend_from_slice(files);
+        assert!(!invoke(&args).status.success());
+    }
+    export("rejected");
+    assert!(workspace.join("rejected/2.tar.zst").exists());
+    run(&[
+        "cache",
+        "import-test-results",
+        "--plan",
+        "cold/plan.json",
+        "1.json",
+        "2.json",
+    ]);
+    export("warm");
+    assert!(!workspace.join("warm/1.tar.zst").exists());
+    run(&[
+        "test",
+        "--export-tests",
+        "other",
+        "--test-environment",
+        "new-image",
+    ]);
+    assert!(workspace.join("other/1.tar.zst").exists());
+    fs::write(
+        workspace.join("tests/sample.rs"),
+        "#[test] fn changed() { panic!(\"failed on runner\"); }",
+    )
+    .unwrap();
+    export("partial");
+    assert!(workspace.join("partial/1.tar.zst").exists());
+    assert!(!workspace.join("partial/2.tar.zst").exists());
+    let failed = invoke(&[
+        "test",
+        "--import-tests",
+        "partial/1.tar.zst",
+        "--results",
+        "failed.json",
+    ]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("failed on runner"));
+    assert!(!invoke(&[
+        "cache",
+        "import-test-results",
+        "--plan",
+        "partial/plan.json",
+        "failed.json"
+    ])
+    .status
+    .success());
+    export("retry");
+    assert!(workspace.join("retry/1.tar.zst").exists());
+    assert!(!workspace.join("retry/2.tar.zst").exists());
+}
+
+#[test]
 fn uncached_binaries_export_without_retaining_the_link() {
     let directory = TestDirectory::new("uncached-binaries");
     let workspace = directory.path.join("workspace");

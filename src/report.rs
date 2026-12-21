@@ -86,6 +86,7 @@ impl Report {
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct ScheduleSummary {
     pub executed: usize,
+    pub deferred: usize,
     pub cached: usize,
     pub downloaded: usize,
     pub cancelled: usize,
@@ -322,6 +323,7 @@ pub struct UnitOutcome {
 #[serde(rename_all = "snake_case")]
 pub enum UnitStatus {
     Success,
+    Deferred,
     Failed,
     Cancelled,
     Skipped,
