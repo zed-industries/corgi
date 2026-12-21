@@ -9,18 +9,18 @@ permissions:
   contents: read
 
 jobs:
-  # Split by the last character so even the expensive remote_cache:: tests
-  # spread across both Macs. The negated class includes future test names.
+  # Balance time rather than case counts: the suffix splits the expensive
+  # remote_cache:: fixtures, and its complement covers future test names.
   macos:
-    name: ${{ matrix.suite }}
+    name: macOS · shard ${{ matrix.shard }}/2
     strategy:
       fail-fast: false
       matrix:
         include:
-          - suite: unit
-            filter: '[a-l]$'
-          - suite: integration
-            filter: '[^a-l]$'
+          - shard: 1
+            filter: '[a-k]$'
+          - shard: 2
+            filter: '[^a-k]$'
     runs-on:
       - namespace-profile-mac-ex;overrides.cache-tag=corgi-macos
     timeout-minutes: 45
@@ -52,7 +52,7 @@ jobs:
         run: |
           CORGI_CURL="$PWD/tests/support/cached-curl.py" "$BOOTSTRAP_CORGI" build --locked --bin corgi
       - name: Run unit tests
-        if: matrix.suite == 'unit'
+        if: matrix.shard == 1
         run: ./target/debug/corgi test --bin corgi --pending-uploads "$RUNNER_TEMP/unit.json"
       - name: Prepare the shared fixture toolchain
         # Use an unpinned workspace outside the checkout, just like the tests.
@@ -64,7 +64,7 @@ jobs:
           CORGI_CURL="$PWD/tests/support/cached-curl.py" ./target/debug/corgi fetch -C "$fixture/workspace"
           echo "CORGI_TEST_SHARED_STORE=$CORGI_STORE" >> "$GITHUB_ENV"
       - name: Save pinned Zig archive
-        if: github.ref == 'refs/heads/main' && matrix.suite == 'integration' && steps.zig.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && matrix.shard == 2 && steps.zig.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: target/ci-zig
@@ -82,7 +82,7 @@ jobs:
           CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
         run: |
           if [[ -n "$CORGI_R2_ACCESS_KEY_ID" && -n "$CORGI_R2_SECRET_ACCESS_KEY" ]]; then
-            if [[ "${{ matrix.suite }}" == unit ]]; then
+            if [[ "${{ matrix.shard }}" == 1 ]]; then
               ./target/debug/corgi cache upload "$RUNNER_TEMP/unit.json"
             fi
             ./target/debug/corgi cache upload "$RUNNER_TEMP/tests.json"
