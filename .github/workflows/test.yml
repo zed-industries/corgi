@@ -217,6 +217,9 @@ jobs:
 
   windows-smoke:
     needs: linux-smoke
+    # The main-only verification job is skipped on branches. Don't inherit
+    # that skip when Linux actually built the Windows artifact.
+    if: ${{ !cancelled() && needs.linux-smoke.result == 'success' }}
     runs-on: windows-2025
     timeout-minutes: 5
     steps:
