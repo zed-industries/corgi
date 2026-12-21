@@ -2,7 +2,7 @@
 //!
 //! `corgi clean` retention is age-based and runs at most once a day, which a
 //! busy CI host can outgrow within hours: every commit relinks large test and
-//! binary executables whose content hashes never repeat. Two opt-in environment
+//! binary executables whose content hashes never repeat. Opt-in environment
 //! settings apply before and after every build, whatever its outcome, and
 //! during `corgi clean`:
 //!
@@ -12,6 +12,10 @@
 //! - `CORGI_STORE_MIN_FREE_SPACE` (for example `80G`) triggers eviction when
 //!   the store filesystem has less space available to the builder. Eviction
 //!   targets 25% more free space (100 GiB in this example) to avoid thrashing.
+//! - `CORGI_STORE_SNAPSHOT_BUDGET` (for example `200G`) also reserves that
+//!   free space within a snapshot budget shared by the entire filesystem.
+//!   Some runners expand the mount by the amount of data they restore, but
+//!   won't restore the next snapshot if its contents exceed the budget.
 //!
 //! A blob's space is only freed once every hard link to it is gone, and the
 //! store links each artifact into a dependency pool (`pool-link/` or
@@ -31,6 +35,7 @@ use std::time::{Duration, SystemTime};
 
 const OVERSIZED_EXECUTABLE_TTL_VARIABLE: &str = "CORGI_OVERSIZED_EXECUTABLE_TTL";
 const MIN_FREE_SPACE_VARIABLE: &str = "CORGI_STORE_MIN_FREE_SPACE";
+const SNAPSHOT_BUDGET_VARIABLE: &str = "CORGI_STORE_SNAPSHOT_BUDGET";
 
 const SIZE_FORMAT: &str =
     "expected a whole number of bytes, optionally followed by K, M, G, or T (e.g. 80G)";
@@ -41,24 +46,53 @@ const SIZE_FORMAT: &str =
 pub struct StoreLimits {
     /// How long an executable too large for the remote cache is kept unused.
     pub oversized_executable_ttl: Option<Duration>,
-    /// Available bytes below which the store starts evicting entries.
-    pub min_free_bytes: Option<u64>,
+    free_space: Option<FreeSpace>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FreeSpace {
+    minimum: u64,
+    snapshot_budget: Option<u64>,
+}
+
+impl FreeSpace {
+    fn available(self, stat: &libc::statvfs) -> u64 {
+        let block_size = u128::from(stat.f_frsize);
+        // Reserved blocks aren't available to the builder, but they aren't
+        // snapshot contents either. Use f_bfree, not f_bavail, to measure use.
+        let mut available = u128::from(stat.f_bavail) * block_size;
+        if let Some(budget) = self.snapshot_budget {
+            let used = u128::from(stat.f_blocks.saturating_sub(stat.f_bfree)) * block_size;
+            available = available.min(u128::from(budget).saturating_sub(used));
+        }
+        available.try_into().unwrap_or(u64::MAX)
+    }
 }
 
 impl StoreLimits {
-    /// Reads `CORGI_OVERSIZED_EXECUTABLE_TTL` and `CORGI_STORE_MIN_FREE_SPACE`.
+    /// Reads the store's retention and free-space settings.
     ///
     /// An unset or empty variable means no limit.
     ///
     /// # Errors
     ///
-    /// Returns an error naming the variable when its value cannot be parsed.
+    /// Returns an error for invalid sizes or a budget without a usable minimum.
     pub fn from_env() -> Result<StoreLimits> {
+        let minimum = read_variable(MIN_FREE_SPACE_VARIABLE, parse_size)?;
+        let snapshot_budget = read_variable(SNAPSHOT_BUDGET_VARIABLE, parse_size)?;
+        if let Some(budget) = snapshot_budget {
+            if !minimum.is_some_and(|bytes| bytes > 0 && bytes <= budget) {
+                bail!("{SNAPSHOT_BUDGET_VARIABLE} requires a positive {MIN_FREE_SPACE_VARIABLE} no larger than the budget");
+            }
+        }
         Ok(StoreLimits {
             oversized_executable_ttl: read_variable(OVERSIZED_EXECUTABLE_TTL_VARIABLE, |value| {
                 crate::cli::parse_clean_age(value).map_err(anyhow::Error::msg)
             })?,
-            min_free_bytes: read_variable(MIN_FREE_SPACE_VARIABLE, parse_size)?,
+            free_space: minimum.map(|minimum| FreeSpace {
+                minimum,
+                snapshot_budget,
+            }),
         })
     }
 
@@ -157,17 +191,15 @@ fn enforce_at(store: &Store, now: SystemTime) -> Result<Trimmed> {
             .context("oversized executable TTL is too large to calculate a cutoff")?;
         expire_oversized_executables(store, cutoff, &mut trimmed)?;
     }
-    if let Some(minimum) = limits.min_free_bytes {
+    if let Some(space) = limits.free_space {
         let path = CString::new(store.root.as_os_str().as_bytes())?;
-        reclaim_space(store, minimum, &mut trimmed, || {
-            // f_bavail excludes filesystem blocks reserved for other users.
+        reclaim_space(store, space.minimum, &mut trimmed, || {
             let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
             if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
                 return Err(std::io::Error::last_os_error())
                     .with_context(|| format!("checking free space at {}", store.root.display()));
             }
-            let bytes = u128::from(stat.f_bavail) * u128::from(stat.f_frsize);
-            Ok(bytes.try_into().unwrap_or(u64::MAX))
+            Ok(space.available(&stat))
         })?;
     }
     Ok(trimmed)
@@ -352,7 +384,7 @@ fn reclaim_space(
     }
     if available < minimum {
         eprintln!(
-            "corgi warning: {} has {available} bytes available, below {MIN_FREE_SPACE_VARIABLE}={minimum} after eviction",
+            "corgi warning: {} has {available} bytes available under configured limits, below {MIN_FREE_SPACE_VARIABLE}={minimum} after eviction",
             store.root.display(),
         );
     }
@@ -402,10 +434,30 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_headroom_is_independent_of_restored_volume_growth() {
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        stat.f_frsize = 4096;
+        let gib = 1 << 30;
+        let space = FreeSpace {
+            minimum: 18 * gib,
+            snapshot_budget: Some(50 * gib),
+        };
+        // Each restored GiB enlarges the mount, keeping 50 GiB physically free.
+        stat.f_bfree = 50 << 18;
+        stat.f_bavail = 49 << 18;
+        for (used, remaining) in [(32, 18), (33, 17), (51, 0)] {
+            stat.f_blocks = stat.f_bfree + (used << 18);
+            assert_eq!(space.available(&stat), remaining * gib);
+        }
+        stat.f_blocks = stat.f_bfree;
+        assert_eq!(space.available(&stat), 49 * gib);
+    }
+
+    #[test]
     fn expired_executables_and_bundles_are_removed() {
         let fixture = Fixture::new(StoreLimits {
             oversized_executable_ttl: Some(Duration::from_secs(3600)),
-            min_free_bytes: None,
+            free_space: None,
         });
         let old = fixture.blob('a', 10, Some(2 * 3600));
         let fresh = fixture.blob('b', 10, Some(60));
