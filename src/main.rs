@@ -372,7 +372,8 @@ fn real_main() -> Result<()> {
                         &args.args,
                     )
                 }
-                cli::Command::Fetch => build::fetch(store, &dir),
+                cli::Command::Fetch { windows_sdk: true } => build::fetch_windows_sdk(&store),
+                cli::Command::Fetch { windows_sdk: false } => build::fetch(store, &dir),
                 cli::Command::Clean(args) => build::clean(&store, args.cache, args.older_than),
                 cli::Command::Cache {
                     command: cli::CacheCommand::Upload(args),

@@ -3832,6 +3832,12 @@ fn ensure_xwin_executable(store: &Store, host: &str) -> Result<PathBuf> {
     ensure_tool(store, &spec)
 }
 
+pub fn fetch_windows_sdk(store: &Store) -> Result<()> {
+    let host = HostPlatform::current()?.triple();
+    ensure_windows_sdk(store, &host)?;
+    Ok(())
+}
+
 fn ensure_windows_sdk(store: &Store, host: &str) -> Result<PathBuf> {
     let dest = store
         .root
@@ -3848,48 +3854,16 @@ fn ensure_windows_sdk(store: &Store, host: &str) -> Result<PathBuf> {
         crate::windows::SDK_VERSION,
         crate::windows::CRT_VERSION
     );
-    let staging = store.tmp_path("windows-sdk");
-    let xwin_cache = store.tmp_path("xwin-cache");
-    let _xwin_cache_cleanup = compiler_race::Staging(vec![xwin_cache.clone()]);
-    fs::create_dir_all(&staging)?;
-    fs::create_dir_all(&xwin_cache)?;
-    // Keep xwin's unpack cache on the same filesystem as `staging` so splat
-    // can rename unpacked SDK files into `staging` without EXDEV when
-    // CORGI_STORE lives on a separate cache volume from `/tmp`.
-    let st = Command::new(&xwin)
-        .env("TMPDIR", &xwin_cache)
-        .args([
-            "--accept-license",
-            "--manifest-version",
-            crate::windows::MANIFEST_VERSION,
-            "--sdk-version",
-            crate::windows::SDK_VERSION,
-            "--crt-version",
-            crate::windows::CRT_VERSION,
-            "--arch",
-            crate::windows::SDK_ARCHES,
-            "--cache-dir",
-        ])
-        .arg(&xwin_cache)
-        .args(["splat", "--output"])
-        .arg(&staging)
-        .status()
-        .with_context(|| format!("running {}", xwin.display()))?;
-    if !st.success() {
-        fs::remove_dir_all(&staging).ok();
-        bail!("xwin splat failed with {st}");
-    }
+    let work = store.tmp_path("windows-sdk");
+    let _cleanup = compiler_race::Staging(vec![work.clone()]);
+    fs::create_dir(&work)?;
+    let staging = crate::windows::splat_sdk(&xwin, &work)?;
     crate::windows::validate_sdk(&staging)?;
     fs::create_dir_all(dest.parent().unwrap())?;
     match fs::rename(&staging, &dest) {
         Ok(()) => {}
-        Err(_) if crate::windows::validate_sdk(&dest).is_ok() => {
-            fs::remove_dir_all(&staging).ok();
-        }
-        Err(error) => {
-            fs::remove_dir_all(&staging).ok();
-            return Err(error).context("publishing Windows SDK");
-        }
+        Err(_) if crate::windows::validate_sdk(&dest).is_ok() => {}
+        Err(error) => return Err(error).context("publishing Windows SDK"),
     }
     touch_tool_marker(&dest);
     Ok(dest)

@@ -303,6 +303,11 @@ fn main() {
 EOF
 
 cargo generate-lockfile --offline --manifest-path "$windows_fixture/Cargo.toml"
+# A runner image can seed a fresh store with just the SDK, without xwin
+# or a checkout. Both Windows targets must use it without another install.
+seed="$temp_root/seed"
+(cd "$temp_root" && CORGI_STORE="$seed" "$self_bin" fetch --windows-sdk)
+cp -a "$seed"/tools/windows-sdk-* "$CORGI_STORE/tools/"
 for win_target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
   for profile_flag in "" "--release"; do
     (cd "$windows_fixture" && "$self_bin" build \
@@ -311,6 +316,10 @@ for win_target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
       --target-dir "$temp_root/windows-target")
   done
 done
+if compgen -G "$CORGI_STORE/tools/xwin-*" >/dev/null; then
+  echo "Windows build did not reuse the preinstalled SDK" >&2
+  exit 1
+fi
 python3 - "$temp_root/windows-target" "$CORGI_STORE" <<'EOF'
 import pathlib, struct, sys
 root = pathlib.Path(sys.argv[1])

@@ -9,8 +9,10 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 pub const XWIN_VERSION: &str = "0.10.0";
 pub const MANIFEST_VERSION: &str = "17";
@@ -85,6 +87,72 @@ pub fn is_supported_target(triple: &str) -> bool {
 
 pub fn sdk_dir_name() -> String {
     format!("windows-sdk-{SDK_VERSION}-crt-{CRT_VERSION}")
+}
+
+/// Run xwin in a private directory on the store filesystem so splat can move files.
+pub fn splat_sdk(xwin: &Path, work: &Path) -> Result<PathBuf> {
+    let output = work.join("sdk");
+    let mut command = Command::new(xwin);
+    command
+        .env("TMPDIR", work)
+        .args([
+            "--accept-license",
+            "--manifest-version",
+            MANIFEST_VERSION,
+            "--sdk-version",
+            SDK_VERSION,
+            "--crt-version",
+            CRT_VERSION,
+            "--arch",
+            SDK_ARCHES,
+            "--cache-dir",
+        ])
+        .arg(work)
+        .args(["splat", "--output"])
+        .arg(&output)
+        .stdout(Stdio::inherit());
+
+    let mut delays = [1, 2].into_iter();
+    loop {
+        fs::create_dir(&output)?;
+        let result = command
+            .output()
+            .with_context(|| format!("running {}", xwin.display()))?;
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        eprint!("{stderr}");
+        if result.status.success() {
+            return Ok(output);
+        }
+        let Some(seconds) = delays.next().filter(|_| retryable_download(&stderr)) else {
+            bail!("xwin splat failed with {}", result.status);
+        };
+        // xwin rechecks cached payloads in dl/, but splat can have moved
+        // files out of unpack/ before another concurrent download failed.
+        fs::remove_dir_all(&output)?;
+        let unpack = work.join("unpack");
+        if unpack.exists() {
+            fs::remove_dir_all(unpack)?;
+        }
+        eprintln!("Retrying Windows SDK download in {seconds}s");
+        std::thread::sleep(Duration::from_secs(seconds));
+    }
+}
+
+// xwin 0.10.0's --http-retry handles truncated bodies, not DNS or connect failures.
+fn retryable_download(stderr: &str) -> bool {
+    let message = stderr.to_ascii_lowercase();
+    (message.contains("http get request for") || message.contains("failed to retrieve body for"))
+        && [
+            "failed to lookup address information",
+            "temporary failure in name resolution",
+            "connection reset",
+            "connection aborted",
+            "timed out",
+            "timeout",
+            "unexpected eof",
+        ]
+        .iter()
+        .any(|cause| message.contains(cause))
 }
 
 pub fn validate_sdk(path: &Path) -> Result<()> {
@@ -374,6 +442,51 @@ fn plan(config: &DriverConfig, tool: &str, args: &[OsString]) -> Result<Invocati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn sdk_retry_reuses_downloads_but_not_partial_output() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let work = std::env::temp_dir().join(format!("corgi-xwin-{}", std::process::id()));
+        std::fs::create_dir(&work)?;
+        let xwin = work.join("xwin");
+        std::fs::write(
+            &xwin,
+            r#"#!/bin/sh
+set -eu
+while [ "$1" != --cache-dir ]; do shift; done
+cache=$2
+output=$5
+if [ ! -f "$cache/dl/complete.cab" ]; then
+    mkdir -p "$cache/dl" "$cache/unpack"
+    touch "$cache/dl/complete.cab" "$cache/unpack/partial" "$output/partial"
+    echo 'Error: HTTP GET request for https://example.org/sdk.cab failed' >&2
+    echo '    io: failed to lookup address information: Try again' >&2
+    exit 1
+fi
+test ! -e "$cache/unpack/partial"
+test ! -e "$output/partial"
+touch "$output/complete"
+"#,
+        )?;
+        std::fs::set_permissions(&xwin, std::fs::Permissions::from_mode(0o755))?;
+        let sdk = splat_sdk(&xwin, &work)?;
+        assert!(sdk.join("complete").is_file());
+        std::fs::remove_dir_all(work)?;
+        Ok(())
+    }
+
+    #[test]
+    fn sdk_retry_requires_a_transient_download_error() {
+        assert!(retryable_download(
+            "HTTP GET request for sdk.cab failed\nio: connection reset by peer"
+        ));
+        assert!(!retryable_download(
+            "HTTP GET request for sdk.cab failed\nHTTP status 404"
+        ));
+        assert!(!retryable_download("checksum mismatch"));
+        assert!(!retryable_download("failed to unpack: operation timed out"));
+    }
 
     fn test_config() -> DriverConfig {
         DriverConfig {

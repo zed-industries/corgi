@@ -149,7 +149,11 @@ pub enum Command {
     Fmt(FmtArgs),
 
     /// Fetch dependencies into the shared cache
-    Fetch,
+    Fetch {
+        /// Fetch only the pinned Windows SDK and CRT into the store (Linux; no project required)
+        #[arg(long)]
+        windows_sdk: bool,
+    },
 
     /// Build twice and compare artifacts for determinism
     Audit(AuditArgs),
