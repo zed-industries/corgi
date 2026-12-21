@@ -9,9 +9,37 @@ permissions:
   contents: read
 
 jobs:
+  # A fast-forward can reuse the exact commit's branch tests. Re-running
+  # main explicitly still runs the full suite and warms the trusted caches.
+  verified:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.lookup.outputs.run }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Find successful Test Corgi push
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! run=$(bash ci/verified-test-run.sh); then
+            echo "::warning::Could not verify prior tests; running the full suite."
+          elif [[ -n "$run" ]]; then
+            echo "Reusing $run for $GITHUB_SHA"
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+          fi
+
   # Balance cold fixture setup rather than case counts. Each suffix group
   # gets four remote_cache:: tests; the last also catches new suffixes.
   macos:
+    needs: verified
+    if: ${{ !cancelled() && !needs.verified.outputs.run }}
     name: macOS · shard ${{ matrix.shard }}/4
     strategy:
       fail-fast: false
@@ -93,6 +121,8 @@ jobs:
           fi
 
   linux-integration:
+    needs: verified
+    if: ${{ !cancelled() && !needs.verified.outputs.run }}
     runs-on: namespace-profile-linux-ex;overrides.cache-tag=corgi-linux-integration
     timeout-minutes: 60
     env:
@@ -122,6 +152,8 @@ jobs:
         run: nix develop --command ./target/debug/corgi test --test end_to_end --force
 
   linux-smoke:
+    needs: verified
+    if: ${{ !cancelled() && !needs.verified.outputs.run }}
     runs-on: namespace-profile-linux-ex;overrides.cache-tag=corgi-linux
     timeout-minutes: 20
     env:
