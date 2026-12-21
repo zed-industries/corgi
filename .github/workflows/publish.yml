@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  # Each target builds on a native runner, which also verifies its libclang loads.
+  # Linux x64 also cross-compiles the standalone Windows test runner.
   build-linux:
     name: Build ${{ matrix.target }} release asset
     strategy:
@@ -129,6 +129,16 @@ jobs:
           # download Linux llvm-tools or Darwin compiler-rt unverified.
           grep -qF "$llvm_sha256" dist/verify/corgi
           grep -qF "$CORGI_LLVM_TOOLS_SHA256" dist/verify/corgi
+
+      - name: Build Windows x64 test runner and smoke shard
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: bash ci/build-windows-runner.sh ./target/debug/corgi dist/windows
+      - uses: actions/upload-artifact@v4
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        with:
+          name: corgi-windows
+          path: dist/windows
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         with:
@@ -254,9 +264,20 @@ jobs:
             dist/corgi-aarch64-apple-darwin.tar.gz.sha256
           if-no-files-found: error
 
+  windows-smoke:
+    needs: build-linux
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: corgi-windows
+      - name: Verify the Windows release runner without a Rust toolchain
+        run: .\windows-smoke.ps1
+
   publish:
     name: Publish Corgi
-    needs: [build-linux, build-macos]
+    needs: [build-linux, build-macos, windows-smoke]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -279,7 +300,7 @@ jobs:
           set -euo pipefail
           tag="v${VERSION}"
           test "$GITHUB_REF_NAME" = "$tag"
-          (cd dist && sha256sum --check *.tar.gz.sha256)
+          (cd dist && sha256sum --check *.tar.gz.sha256 corgi.exe.sha256)
           if existing="$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
             if [ "$existing" != true ]; then
               echo "Refusing to replace the published release $tag" >&2
@@ -290,7 +311,7 @@ jobs:
             gh release delete "$tag" --yes
           fi
           sh -n install.sh
-          assets=("install.sh")
+          assets=("install.sh" "dist/corgi.exe" "dist/corgi.exe.sha256")
           for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
             assets+=("dist/corgi-${target}.tar.gz" "dist/corgi-${target}.tar.gz.sha256")
           done
@@ -300,7 +321,7 @@ jobs:
             --verify-tag \
             --target "$GITHUB_SHA" \
             --title "Corgi ${VERSION}" \
-            --notes "Automated Corgi release ${VERSION}."
+            --notes "Corgi ${VERSION}. The Windows x64 corgi.exe is a standalone test runner for shards exported with corgi test --export-tests, not a Windows build tool."
 
       - name: Publish GitHub release
         env:

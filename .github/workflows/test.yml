@@ -205,11 +205,4 @@ jobs:
         with:
           name: windows-smoke
       - name: Execute a Linux-built Windows shard without a Rust toolchain
-        run: |
-          $env:PATH = "$env:SystemRoot\System32"
-          .\corgi.exe test --import-tests 1.tar.zst --results results.json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $results = Get-Content -Raw results.json | ConvertFrom-Json
-          if ($results.harnesses.Count -ne 1 -or $results.harnesses[0].passed -ne 1) {
-            throw "Expected one passing Windows test"
-          }
+        run: .\windows-smoke.ps1
