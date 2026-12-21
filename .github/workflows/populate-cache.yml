@@ -2,43 +2,78 @@ name: Populate Corgi build cache
 
 on:
   workflow_dispatch:
+  # A fast-forward can pass Test Corgi without running any build jobs on main.
+  workflow_run:
+    workflows: ["Test Corgi"]
+    branches: [main]
+    types: [completed]
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build-cache:
-    runs-on:
-      - namespace-profile-mac-ex;overrides.cache-tag=corgi-macos
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_sha == github.sha))
+    # Restrict this environment to main in GitHub. A workflow-level if alone
+    # cannot protect the writer from changes to a topic branch's workflow.
+    environment: corgi-cache-write
+    # Use clean runners, not a branch's writable build store. Remote keys
+    # include the absolute store path, so match the Namespace readers.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            store: /Volumes/cache/corgi
+          - runner: ubuntu-24.04
+            store: /cache/corgi
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
-      CORGI_STORE: /Volumes/cache/corgi
+      CORGI_STORE: ${{ matrix.store }}
     steps:
-      - uses: namespacelabs/nscloud-checkout-action@445c25d7009680597d73eb03c4e1cd5be522ed73 # v9.0.0
-      - uses: namespacelabs/nscloud-cache-action@v1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          cache: rust
-          path: ~/.rustup
-      - name: Install stable Rust
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-      - name: Build Corgi
-        run: cargo build --locked
-      - name: Configure private cache reads
+          persist-credentials: false
+      - name: Require a green push for this main commit
         env:
-          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_ACCESS_KEY_ID }}
-          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
-        run: python3 ci/configure-cache-credentials.py
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(bash ci/verified-test-run.sh)
+          test -n "$run" || { echo "::error::No successful Test Corgi push for $GITHUB_SHA"; exit 1; }
+          echo "Verified $run"
+      - name: Prepare a clean build store
+        run: |
+          sudo mkdir -p "$(dirname "$CORGI_STORE")"
+          sudo mkdir "$CORGI_STORE"
+          sudo chown "$(id -u)" "$CORGI_STORE"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # As in the Linux release job, allow the build sandbox to use user namespaces.
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            unshare -Ur true
+          fi
+      - name: Bootstrap from main
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: cargo build --locked --bin corgi
+      - name: Stage build artifacts without caching test passes
+        run: |
+          ./target/debug/corgi test --locked --no-run --target-dir "$RUNNER_TEMP/out" \
+            --pending-uploads "$RUNNER_TEMP/build.json"
       - name: Publish build cache
         env:
           CORGI_R2_WRITE_URL: https://9a5426ad4c05881db7cff829de5f13e4.r2.cloudflarestorage.com/corgi-build-cache
-          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_ACCESS_KEY_ID }}
-          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
+          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_WRITE_ACCESS_KEY_ID }}
+          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_WRITE_SECRET_ACCESS_KEY }}
         run: |
-          set -euo pipefail
-          if [ -z "${CORGI_R2_ACCESS_KEY_ID:-}" ] || [ -z "${CORGI_R2_SECRET_ACCESS_KEY:-}" ]; then
-            echo "Skipping cache upload: R2 credentials are not configured."
-            exit 0
-          fi
-          ./target/debug/corgi build --upload
+          : "${CORGI_R2_ACCESS_KEY_ID:?Missing cache writer access key ID}"
+          : "${CORGI_R2_SECRET_ACCESS_KEY:?Missing cache writer secret}"
+          ./target/debug/corgi cache upload "$RUNNER_TEMP/build.json"

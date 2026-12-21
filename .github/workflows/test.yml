@@ -71,8 +71,8 @@ jobs:
           echo "BOOTSTRAP_CORGI=$RUNNER_TEMP/corgi-bootstrap/bin/corgi" >> "$GITHUB_ENV"
       - name: Configure private cache reads
         env:
-          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_ACCESS_KEY_ID }}
-          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
+          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_READ_ACCESS_KEY_ID }}
+          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_READ_SECRET_ACCESS_KEY }}
         run: python3 ci/configure-cache-credentials.py
       - name: Restore pinned Zig archive
         id: zig
@@ -85,7 +85,7 @@ jobs:
           CORGI_CURL="$PWD/tests/support/cached-curl.py" "$BOOTSTRAP_CORGI" build --locked --bin corgi
       - name: Run unit tests
         if: matrix.shard == 1
-        run: ./target/debug/corgi test --bin corgi --pending-uploads "$RUNNER_TEMP/unit.json"
+        run: ./target/debug/corgi test --bin corgi
       - name: Prepare the shared fixture toolchain
         # Corgi puts its pinned rustc first on the test harness's PATH.
         # A fetch outside the harness would otherwise use the runner's Rust.
@@ -102,24 +102,10 @@ jobs:
         with:
           path: target/ci-zig
           key: ${{ steps.zig.outputs.cache-primary-key }}
-      # Filtered runs can publish build artifacts, never a full-suite pass.
       - name: Run end-to-end tests (${{ matrix.filter }})
         env:
           FILTER: ${{ matrix.filter }}
-        run: ./target/debug/corgi test --test end_to_end --force --pending-uploads "$RUNNER_TEMP/tests.json" "$FILTER"
-      - name: Populate the macOS test cache
-        if: github.ref == 'refs/heads/main'
-        env:
-          CORGI_R2_WRITE_URL: https://9a5426ad4c05881db7cff829de5f13e4.r2.cloudflarestorage.com/corgi-build-cache
-          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_ACCESS_KEY_ID }}
-          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
-        run: |
-          if [[ -n "$CORGI_R2_ACCESS_KEY_ID" && -n "$CORGI_R2_SECRET_ACCESS_KEY" ]]; then
-            if [[ "${{ matrix.shard }}" == 1 ]]; then
-              ./target/debug/corgi cache upload "$RUNNER_TEMP/unit.json"
-            fi
-            ./target/debug/corgi cache upload "$RUNNER_TEMP/tests.json"
-          fi
+        run: ./target/debug/corgi test --test end_to_end --force "$FILTER"
 
   # Keep the default shell's package build and sandboxed unit checks off
   # the integration critical path without losing Nix packaging coverage.
@@ -160,8 +146,8 @@ jobs:
         run: nix develop .#integration --command cargo build --locked
       - name: Configure private cache reads
         env:
-          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_ACCESS_KEY_ID }}
-          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
+          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_READ_ACCESS_KEY_ID }}
+          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_READ_SECRET_ACCESS_KEY }}
         run: python3 ci/configure-cache-credentials.py
       - name: Run end-to-end tests
         # Linux does not support a store shared between tests yet, so each
@@ -188,20 +174,12 @@ jobs:
           echo "BOOTSTRAP_CORGI=$RUNNER_TEMP/corgi-bootstrap/bin/corgi" >> "$GITHUB_ENV"
       - name: Configure private cache reads
         env:
-          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_ACCESS_KEY_ID }}
-          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
+          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_READ_ACCESS_KEY_ID }}
+          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_READ_SECRET_ACCESS_KEY }}
         run: python3 ci/configure-cache-credentials.py
       - name: Build Corgi
-        env:
-          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_ACCESS_KEY_ID }}
-          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_SECRET_ACCESS_KEY }}
         run: |
-          if [ "$GITHUB_REF" = "refs/heads/main" ] && [ -n "${CORGI_R2_ACCESS_KEY_ID:-}" ] && [ -n "${CORGI_R2_SECRET_ACCESS_KEY:-}" ]; then
-            CORGI_R2_WRITE_URL="https://9a5426ad4c05881db7cff829de5f13e4.r2.cloudflarestorage.com/corgi-build-cache" \
-              "$BOOTSTRAP_CORGI" build --locked --bin corgi --upload
-          else
-            "$BOOTSTRAP_CORGI" build --locked --bin corgi
-          fi
+          "$BOOTSTRAP_CORGI" build --locked --bin corgi
       - name: Run Linux unit tests on Namespace
         run: ./target/debug/corgi test --bin corgi
       - name: Self-host and compile C in the sandbox on Namespace

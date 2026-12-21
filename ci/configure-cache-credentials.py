@@ -22,9 +22,10 @@ if (urlsplit(url).hostname or "").endswith(".r2.cloudflarestorage.com"):
             # Explicit publishing still requires its write credentials.
             raise SystemExit(0)
         fields[field] = value
+    os.umask(0o077)
     path = Path.home() / ".config" / "corgi" / "credentials"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        f"[{json.dumps(url)}]\n"
-        + "".join(f"{field} = {json.dumps(value)}\n" for field, value in fields.items())
-    )
+    with path.open("x") as credentials:
+        credentials.write(f"[{json.dumps(url)}]\n")
+        for field, value in fields.items():
+            credentials.write(f"{field} = {json.dumps(value)}\n")
