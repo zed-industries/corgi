@@ -3254,6 +3254,19 @@ fn record_target_without_harness(
     let target = package
         .targets
         .iter()
+        // Cargo permits the same name (and even source path) in multiple target kinds.
+        .filter(|target| {
+            if declared_kind == "lib" {
+                !target.kind.iter().any(|kind| {
+                    matches!(
+                        kind.as_str(),
+                        "bin" | "example" | "test" | "bench" | "custom-build"
+                    )
+                })
+            } else {
+                target.kind.iter().any(|kind| kind == declared_kind)
+            }
+        })
         .find(|target| {
             if let Some(name) = declared_name {
                 return target.name == name;
@@ -3262,12 +3275,6 @@ fn record_target_without_harness(
                 return normalize_path(Path::new(&target.src_path)) == *path;
             }
             declared_kind == "lib"
-                && !target.kind.iter().any(|kind| {
-                    matches!(
-                        kind.as_str(),
-                        "bin" | "example" | "test" | "bench" | "custom-build"
-                    )
-                })
         })
         .with_context(|| {
             format!(
@@ -12522,9 +12529,8 @@ fn compile(
     check_cfgs.extend(bs.check_cfgs.iter().cloned());
 
     let mut link_search: Vec<String> = bs.link_search.clone();
-    if matches!(unit.kind, Kind::Bin) {
-        // native lib search paths from all transitive build scripts must be
-        // visible when linking the final binary
+    if matches!(unit.kind, Kind::Bin | Kind::Test) {
+        // Native libraries not bundled into rlibs are resolved at the final link.
         for i in dependency_closure(ctx, unit.deps.iter().map(|dependency| dependency.unit)) {
             if let Some(r) = results[i].get() {
                 if let Some(b) = &r.res.bs {

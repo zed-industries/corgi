@@ -4049,6 +4049,67 @@ fn binary_name_matches() {{
 }
 
 #[test]
+fn test_harness_links_native_libraries_from_transitive_build_scripts() {
+    let directory = TestDirectory::new("native-test-link");
+    let workspace = &directory.path;
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir_all(workspace.join("leaf/src")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nleaf = {{ path = \"leaf\" }}\n",
+            directory.package_name
+        ),
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("src/lib.rs"),
+        "#[test] fn answer() { assert_eq!(leaf::answer(), 42); }",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("leaf/Cargo.toml"),
+        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("leaf/src/lib.rs"),
+        "extern \"C\" { fn native_answer() -> i32; }\n\
+         pub fn answer() -> i32 { unsafe { native_answer() } }",
+    )
+    .unwrap();
+    // Keep the archive out of the rlib so only the final link can resolve it.
+    fs::write(
+        workspace.join("leaf/build.rs"),
+        r#"use std::{env, fs, path::PathBuf, process::Command};
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("answer.c"), "int native_answer(void) { return 42; }").unwrap();
+    assert!(Command::new(env::var_os("CC").unwrap()).current_dir(&out)
+        .args(["-c", "answer.c", "-o", "answer.o"]).status().unwrap().success());
+    assert!(Command::new(env::var_os("AR").unwrap()).current_dir(&out)
+        .args(["crs", "libanswer.a", "answer.o"]).status().unwrap().success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static:-bundle=answer");
+}"#,
+    )
+    .unwrap();
+    run_corgi(workspace, "test", ["--lib", "--force"]);
+}
+
+#[test]
+fn test_harness_is_independent_of_a_same_named_custom_benchmark() {
+    let directory = TestDirectory::new("same-name-bench");
+    copy_directory(&fixture_path("benchmark-targets"), &directory.path);
+    let manifest = directory.path.join("Cargo.toml");
+    let mut contents = fs::read_to_string(&manifest).unwrap();
+    contents.push_str("\n[lib]\nname = \"custom\"\n");
+    fs::write(manifest, contents).unwrap();
+    run_corgi(&directory.path, "build", ["--tests", "--lib"]);
+}
+
+#[test]
 fn package_target_selectors_reach_cargo_planning() {
     let directory = TestDirectory::new("target-selectors");
     copy_directory(&fixture_path("benchmark-targets"), &directory.path);
