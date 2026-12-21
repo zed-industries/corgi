@@ -1,17 +1,21 @@
-//! Machine-local limits on the disk space the corgi store may occupy.
+//! Machine-local retention and free-space policy for the Corgi store.
 //!
 //! `corgi clean` retention is age-based and runs at most once a day, which a
 //! busy CI host can outgrow within hours: every commit relinks large test and
-//! binary executables whose content hashes never repeat. Two opt-in environment
-//! settings bound the store more tightly. Both are enforced after every build,
-//! whatever its outcome, and by `corgi clean`:
+//! binary executables whose content hashes never repeat. Opt-in environment
+//! settings apply before and after every build, whatever its outcome, and
+//! during `corgi clean`:
 //!
 //! - `CORGI_OVERSIZED_EXECUTABLE_TTL` (for example `1h`) deletes executables
 //!   too large for the remote cache, and `bins/` bundles, once unused for that
 //!   long.
-//! - `CORGI_STORE_MAX_SIZE` (for example `1200G`) caps the whole store. When
-//!   it is exceeded, the least recently used CAS entries are deleted until the
-//!   store fits in 90% of the cap.
+//! - `CORGI_STORE_MIN_FREE_SPACE` (for example `80G`) triggers eviction when
+//!   the store filesystem has less space available to the builder. Eviction
+//!   targets 25% more free space (100 GiB in this example) to avoid thrashing.
+//! - `CORGI_STORE_SNAPSHOT_BUDGET` (for example `200G`) also reserves that
+//!   free space within a snapshot budget shared by the entire filesystem.
+//!   Some runners expand the mount by the amount of data they restore, but
+//!   won't restore the next snapshot if its contents exceed the budget.
 //!
 //! A blob's space is only freed once every hard link to it is gone, and the
 //! store links each artifact into a dependency pool (`pool-link/` or
@@ -21,21 +25,20 @@
 
 use crate::store::Store;
 use anyhow::{bail, Context, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::ffi::CString;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const OVERSIZED_EXECUTABLE_TTL_VARIABLE: &str = "CORGI_OVERSIZED_EXECUTABLE_TTL";
-const MAX_SIZE_VARIABLE: &str = "CORGI_STORE_MAX_SIZE";
-
-/// Share of the cap a size trim aims for, so the next build does not trim again
-/// right away.
-const TRIM_TARGET_PERCENT: u64 = 90;
+const MIN_FREE_SPACE_VARIABLE: &str = "CORGI_STORE_MIN_FREE_SPACE";
+const SNAPSHOT_BUDGET_VARIABLE: &str = "CORGI_STORE_SNAPSHOT_BUDGET";
 
 const SIZE_FORMAT: &str =
-    "expected a whole number of bytes, optionally followed by K, M, G, or T (e.g. 1200G)";
+    "expected a whole number of bytes, optionally followed by K, M, G, or T (e.g. 80G)";
 
 /// Disk limits for one store, read from the environment of the machine that
 /// owns it. The default imposes no limits.
@@ -43,24 +46,53 @@ const SIZE_FORMAT: &str =
 pub struct StoreLimits {
     /// How long an executable too large for the remote cache is kept unused.
     pub oversized_executable_ttl: Option<Duration>,
-    /// Maximum total size of the store, in bytes.
-    pub max_bytes: Option<u64>,
+    free_space: Option<FreeSpace>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FreeSpace {
+    minimum: u64,
+    snapshot_budget: Option<u64>,
+}
+
+impl FreeSpace {
+    fn available(self, stat: &libc::statvfs) -> u64 {
+        let block_size = u128::from(stat.f_frsize);
+        // Reserved blocks aren't available to the builder, but they aren't
+        // snapshot contents either. Use f_bfree, not f_bavail, to measure use.
+        let mut available = u128::from(stat.f_bavail) * block_size;
+        if let Some(budget) = self.snapshot_budget {
+            let used = u128::from(stat.f_blocks.saturating_sub(stat.f_bfree)) * block_size;
+            available = available.min(u128::from(budget).saturating_sub(used));
+        }
+        available.try_into().unwrap_or(u64::MAX)
+    }
 }
 
 impl StoreLimits {
-    /// Reads `CORGI_OVERSIZED_EXECUTABLE_TTL` and `CORGI_STORE_MAX_SIZE`.
+    /// Reads the store's retention and free-space settings.
     ///
     /// An unset or empty variable means no limit.
     ///
     /// # Errors
     ///
-    /// Returns an error naming the variable when its value cannot be parsed.
+    /// Returns an error for invalid sizes or a budget without a usable minimum.
     pub fn from_env() -> Result<StoreLimits> {
+        let minimum = read_variable(MIN_FREE_SPACE_VARIABLE, parse_size)?;
+        let snapshot_budget = read_variable(SNAPSHOT_BUDGET_VARIABLE, parse_size)?;
+        if let Some(budget) = snapshot_budget {
+            if !minimum.is_some_and(|bytes| bytes > 0 && bytes <= budget) {
+                bail!("{SNAPSHOT_BUDGET_VARIABLE} requires a positive {MIN_FREE_SPACE_VARIABLE} no larger than the budget");
+            }
+        }
         Ok(StoreLimits {
             oversized_executable_ttl: read_variable(OVERSIZED_EXECUTABLE_TTL_VARIABLE, |value| {
                 crate::cli::parse_clean_age(value).map_err(anyhow::Error::msg)
             })?,
-            max_bytes: read_variable(MAX_SIZE_VARIABLE, parse_size)?,
+            free_space: minimum.map(|minimum| FreeSpace {
+                minimum,
+                snapshot_budget,
+            }),
         })
     }
 
@@ -121,8 +153,8 @@ pub struct Trimmed {
 ///
 /// # Errors
 ///
-/// Returns an error when a store directory cannot be listed or the TTL is too
-/// large to compute a cutoff. Entries that disappear concurrently are skipped.
+/// Returns an error if the filesystem cannot be queried, a store directory
+/// cannot be listed, or the TTL is too large to compute a cutoff.
 pub fn enforce(store: &Store) -> Result<()> {
     let trimmed = enforce_at(store, SystemTime::now())?;
     if trimmed.expired_executables > 0 || trimmed.expired_bundles > 0 {
@@ -136,8 +168,8 @@ pub fn enforce(store: &Store) -> Result<()> {
     }
     if trimmed.evicted_entries > 0 {
         eprintln!(
-            "{:>12} evicted {} least recently used entries to stay under {}",
-            "CLEAN", trimmed.evicted_entries, MAX_SIZE_VARIABLE
+            "{:>12} evicted {} least recently used entries for {}",
+            "CLEAN", trimmed.evicted_entries, MIN_FREE_SPACE_VARIABLE
         );
     }
     if trimmed.freed_bytes > 0 {
@@ -159,8 +191,16 @@ fn enforce_at(store: &Store, now: SystemTime) -> Result<Trimmed> {
             .context("oversized executable TTL is too large to calculate a cutoff")?;
         expire_oversized_executables(store, cutoff, &mut trimmed)?;
     }
-    if let Some(max_bytes) = limits.max_bytes {
-        cap_store_size(store, max_bytes, &mut trimmed)?;
+    if let Some(space) = limits.free_space {
+        let path = CString::new(store.root.as_os_str().as_bytes())?;
+        reclaim_space(store, space.minimum, &mut trimmed, || {
+            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("checking free space at {}", store.root.display()));
+            }
+            Ok(space.available(&stat))
+        })?;
     }
     Ok(trimmed)
 }
@@ -298,20 +338,23 @@ fn expire_oversized_executables(
     Ok(())
 }
 
-/// Evicts the least recently used files from `cache/` and the pools while the
-/// store exceeds `max_bytes`, stopping once it fits in [`TRIM_TARGET_PERCENT`]
-/// of the cap.
+/// Evicts least recently used files when the store filesystem is under pressure.
 ///
 /// Recency is the mtime use-marker that cache hits refresh. A file is evicted
 /// with all its links at once, and only when every link is in `cache/` or the
 /// pools: one still linked from `bins/` or a `target/` directory is in use, and
 /// deleting it would free nothing.
-fn cap_store_size(store: &Store, max_bytes: u64, trimmed: &mut Trimmed) -> Result<()> {
-    let mut usage = disk_usage(&store.root);
-    if usage <= max_bytes {
+fn reclaim_space(
+    store: &Store,
+    minimum: u64,
+    trimmed: &mut Trimmed,
+    mut available_bytes: impl FnMut() -> Result<u64>,
+) -> Result<()> {
+    let mut available = available_bytes()?;
+    if available >= minimum {
         return Ok(());
     }
-    let target = max_bytes / 100 * TRIM_TARGET_PERCENT;
+    let target = minimum.saturating_add(minimum / 4);
     let mut files: Vec<_> = index_linked_files(store)?
         .into_values()
         .filter(LinkedFile::is_evictable)
@@ -322,56 +365,30 @@ fn cap_store_size(store: &Store, max_bytes: u64, trimmed: &mut Trimmed) -> Resul
             .then_with(|| left.paths.cmp(&right.paths))
     });
     for file in files {
-        if usage <= target {
+        if available >= target {
             break;
         }
         if !file.remove() {
             continue;
         }
         trimmed.evicted_entries += 1;
-        usage = usage.saturating_sub(file.len);
         trimmed.freed_bytes += file.len;
         for path in &file.paths {
             if let Some(name) = path.file_name() {
                 remove_if_present(&store.root.join("ephemeral").join(name))?;
             }
         }
+        // File lengths don't account for sparse files, open handles, or
+        // concurrent writers. Stop on measured space, not estimated savings.
+        available = available_bytes()?;
     }
-    if usage > max_bytes {
+    if available < minimum {
         eprintln!(
-            "corgi warning: the store at {} still uses {:.1} GB, above {MAX_SIZE_VARIABLE}={:.1} GB; the rest is in use or outside the evictable cache",
+            "corgi warning: {} has {available} bytes available under configured limits, below {MIN_FREE_SPACE_VARIABLE}={minimum} after eviction",
             store.root.display(),
-            usage as f64 / 1e9,
-            max_bytes as f64 / 1e9
         );
     }
     Ok(())
-}
-
-/// Total size of the files under `root`, counting each hard-linked inode once.
-/// Entries that vanish or cannot be read during the walk are skipped.
-fn disk_usage(root: &Path) -> u64 {
-    let mut seen = HashSet::new();
-    let mut pending = vec![root.to_path_buf()];
-    let mut total = 0u64;
-    while let Some(directory) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
-            if metadata.is_dir() {
-                pending.push(entry.path());
-            } else if metadata.is_file()
-                && (metadata.nlink() == 1 || seen.insert((metadata.dev(), metadata.ino())))
-            {
-                total += metadata.len();
-            }
-        }
-    }
-    total
 }
 
 fn list_directory(directory: &Path) -> Result<Vec<PathBuf>> {
@@ -417,10 +434,30 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_headroom_is_independent_of_restored_volume_growth() {
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        stat.f_frsize = 4096;
+        let gib = 1 << 30;
+        let space = FreeSpace {
+            minimum: 18 * gib,
+            snapshot_budget: Some(50 * gib),
+        };
+        // Each restored GiB enlarges the mount, keeping 50 GiB physically free.
+        stat.f_bfree = 50 << 18;
+        stat.f_bavail = 49 << 18;
+        for (used, remaining) in [(32, 18), (33, 17), (51, 0)] {
+            stat.f_blocks = stat.f_bfree + (used << 18);
+            assert_eq!(space.available(&stat), remaining * gib);
+        }
+        stat.f_blocks = stat.f_bfree;
+        assert_eq!(space.available(&stat), 49 * gib);
+    }
+
+    #[test]
     fn expired_executables_and_bundles_are_removed() {
         let fixture = Fixture::new(StoreLimits {
             oversized_executable_ttl: Some(Duration::from_secs(3600)),
-            max_bytes: None,
+            free_space: None,
         });
         let old = fixture.blob('a', 10, Some(2 * 3600));
         let fresh = fixture.blob('b', 10, Some(60));
@@ -455,42 +492,33 @@ mod tests {
     }
 
     #[test]
-    fn size_cap_evicts_least_recently_used_entries() {
-        let fixture = Fixture::new(StoreLimits {
-            oversized_executable_ttl: None,
-            max_bytes: Some(1000),
-        });
+    fn free_space_eviction_starts_below_the_minimum_and_stops_at_the_target() {
+        let fixture = Fixture::new(StoreLimits::default());
         let newest = fixture.blob('a', 600, None);
         let oldest = fixture.blob('b', 100, None);
         fixture.age(&oldest, 300);
         let older = fixture.blob('c', 400, None);
         fixture.age(&older, 200);
 
-        let trimmed = enforce_at(&fixture.store, SystemTime::now()).unwrap();
+        let mut trimmed = Trimmed::default();
+        reclaim_space(&fixture.store, 80, &mut trimmed, || Ok(80)).unwrap();
+        assert_eq!(trimmed, Trimmed::default());
 
+        let mut readings = [79, 90, 100].into_iter();
+        reclaim_space(&fixture.store, 80, &mut trimmed, || {
+            Ok(readings.next().unwrap())
+        })
+        .unwrap();
         assert!(!oldest.exists());
-        assert!(
-            !older.exists(),
-            "1000 bytes is within the cap but above the 90% target"
-        );
+        assert!(!older.exists(), "keep evicting above the trigger until 100");
         assert!(newest.exists());
         assert_eq!(trimmed.evicted_entries, 2);
         assert_eq!(trimmed.freed_bytes, 500);
-
-        let trimmed = enforce_at(&fixture.store, SystemTime::now()).unwrap();
-        assert_eq!(
-            trimmed,
-            Trimmed::default(),
-            "a store under its cap is left alone"
-        );
     }
 
     #[test]
-    fn size_cap_evicts_pool_links_and_keeps_files_in_use() {
-        let fixture = Fixture::new(StoreLimits {
-            oversized_executable_ttl: None,
-            max_bytes: Some(1000),
-        });
+    fn free_space_eviction_removes_pool_links_and_keeps_files_in_use() {
+        let fixture = Fixture::new(StoreLimits::default());
         let in_use = fixture.blob('a', 400, None);
         fixture.age(&in_use, 400);
         let target = fixture.store.root.with_extension("target");
@@ -505,7 +533,12 @@ mod tests {
         fixture.age(&orphan, 200);
         let newest = fixture.blob('c', 400, None);
 
-        let trimmed = enforce_at(&fixture.store, SystemTime::now()).unwrap();
+        let mut trimmed = Trimmed::default();
+        let mut readings = [0, 0, 100].into_iter();
+        reclaim_space(&fixture.store, 80, &mut trimmed, || {
+            Ok(readings.next().unwrap())
+        })
+        .unwrap();
 
         assert!(
             in_use.exists(),

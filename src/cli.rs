@@ -258,7 +258,7 @@ pub struct BuildArgs {
     #[arg(long)]
     pub no_export: bool,
 
-    /// Export standalone binaries without caching them; keep caching their dependencies.
+    /// Skip caching standalone binaries and test executables, not dependencies or test results.
     #[arg(long, conflicts_with = "no_export")]
     pub no_cache_binaries: bool,
 

@@ -43,8 +43,10 @@ jobs:
       - name: Prepare GitHub-hosted Linux sandbox environment
         if: runner.environment == 'github-hosted'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y zstd
+          if ! command -v zstd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y zstd
+          fi
           # Ubuntu 24.04's AppArmor policy blocks unprivileged user namespaces.
           # This runner is ephemeral; Corgi's Linux sandbox requires user namespaces.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -88,6 +90,10 @@ jobs:
           printf 'CORGI_LLVM_TOOLS_SHA256=%s\n' "$digest" >> "$GITHUB_ENV"
 
       - name: Build Corgi
+        # This one-shot bootstrap is not the self-hosted release binary.
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
         run: |
           rustup set profile minimal
           cargo build --locked
@@ -170,15 +176,14 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Verify the tagged commit passed Test Corgi on main
+      - name: Verify the tagged commit passed Test Corgi
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/test.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&status=success&per_page=1" \
-            --jq '.workflow_runs[0].html_url // empty')
+          run=$(bash ci/verified-test-run.sh)
           if [[ -z "$run" ]]; then
-            echo "::error::No successful main test run for $GITHUB_SHA. Retry after Test Corgi passes."
+            echo "::error::No successful Test Corgi push for $GITHUB_SHA. Retry after it passes."
             exit 1
           fi
           echo "Verified $run"

@@ -537,90 +537,81 @@ fn oversized_executable_ttl_removes_executables_unused_past_the_ttl() {
 }
 
 #[test]
-fn store_size_cap_is_enforced_after_a_failed_build() {
-    let fixture = Fixture::new("store-size-cap");
+fn free_space_is_checked_before_and_after_a_failed_build() {
+    let fixture = Fixture::new("store-free-space");
+    let blob = fixture.store.join("cache/ab").join("ab".repeat(32));
+    fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    fs::write(&blob, "before").unwrap();
     fixture.write(
         "tests/flaky.rs",
-        "#[test]\nfn flaky() { assert!(std::env::var_os(\"CORGI_TEST_FAIL\").is_none()); }\n",
+        r#"#[test]
+fn flaky() {
+    let blob = std::path::PathBuf::from(std::env::var_os("CORGI_TEST_BLOB").unwrap());
+    assert!(!blob.exists());
+    std::fs::write(blob, "after").unwrap();
+    std::fs::write("ran", "yes").unwrap();
+    panic!("expected failure");
+}
+"#,
     );
-    fixture.run(&["test", "--test", "flaky"]);
-    let usage = store_usage(&fixture.store);
-    let evictable = evictable_cache_bytes(&fixture.store);
-    assert!(evictable > 0, "the first build populates the cache");
-
-    let cap = usage - evictable / 2;
+    // The mounted disk has plenty of space, but its contents exceed this
+    // isolated store's snapshot budget before and after the build.
     let output = fixture
-        .command(&["test", "--test", "flaky", "--force"])
-        .env("CORGI_TEST_FAIL", "1")
-        .env("CORGI_STORE_MAX_SIZE", cap.to_string())
+        .command(&["test", "--test", "flaky"])
+        .env("CORGI_TEST_BLOB", &blob)
+        .env("CORGI_STORE_MIN_FREE_SPACE", "1")
+        .env("CORGI_STORE_SNAPSHOT_BUDGET", "2")
         .output()
         .unwrap();
-
-    assert_failure(&output, "failing test run with a store size cap");
+    assert_failure(&output, "failing test under disk pressure");
     let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(fixture.workspace.join("ran").exists(), "{stderr}");
+    assert!(!blob.exists(), "{stderr}");
     assert!(
-        stderr.contains("to stay under CORGI_STORE_MAX_SIZE"),
+        stderr.contains("below CORGI_STORE_MIN_FREE_SPACE"),
         "{stderr}"
     );
-    assert!(
-        evictable_cache_bytes(&fixture.store) < evictable,
-        "least recently used cache entries are evicted"
-    );
-    assert!(
-        store_usage(&fixture.store) <= cap || stderr.contains("still uses"),
-        "the store fits the cap, or Corgi explains what keeps it above: {stderr}"
-    );
 }
 
-/// Store size with each hard-linked inode counted once, as the size cap counts it.
-fn store_usage(store: &Path) -> u64 {
-    let mut seen = std::collections::HashSet::new();
-    let mut pending = vec![store.to_path_buf()];
-    let mut total = 0;
-    while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(&directory).unwrap() {
-            let metadata = entry.as_ref().unwrap().metadata().unwrap();
-            if metadata.is_dir() {
-                pending.push(entry.unwrap().path());
-            } else if metadata.is_file() && seen.insert((metadata.dev(), metadata.ino())) {
-                total += metadata.len();
-            }
-        }
-    }
-    total
+#[test]
+fn uncached_test_executables_keep_test_results_without_relinking() {
+    let fixture = Fixture::new("uncached-harness");
+    fixture.write(
+        "tests/smoke.rs",
+        r#"#[test]
+fn smoke() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_app")).output().unwrap();
+    assert_eq!(output.stdout, b"42\n");
+    std::fs::write("ran", "yes").unwrap();
 }
-
-/// Bytes in `cache/` and the pools whose every link is there, which the size
-/// cap may evict.
-fn evictable_cache_bytes(store: &Path) -> u64 {
-    let mut directories: Vec<_> = fs::read_dir(store.join("cache"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.is_dir())
-        .collect();
-    directories.extend(["pool-link", "pool-meta", "pool"].map(|name| store.join(name)));
-    let mut files = std::collections::HashMap::new();
-    for directory in directories {
-        let Ok(entries) = fs::read_dir(directory) else {
-            continue;
-        };
-        for entry in entries {
-            let metadata = entry.unwrap().metadata().unwrap();
-            if metadata.is_file() {
-                let (_, _, found) = files.entry((metadata.dev(), metadata.ino())).or_insert((
-                    metadata.len(),
-                    metadata.nlink(),
-                    0,
-                ));
-                *found += 1;
-            }
-        }
+"#,
+    );
+    let args = ["test", "--test", "smoke", "--no-cache-binaries"];
+    fixture.run(&args);
+    let report = fixture.report();
+    let package = &fixture.directory.package_name;
+    let harness = report_unit(&report, package, "compile_test");
+    let outputs = harness["outputs"].as_array().unwrap();
+    assert!(!outputs.is_empty());
+    for output in outputs {
+        let hash = output["hash"].as_str().unwrap();
+        assert!(!fixture
+            .store
+            .join("cache")
+            .join(&hash[..2])
+            .join(hash)
+            .exists());
     }
-    files
-        .values()
-        .filter(|(_, links, found)| links == found)
-        .map(|(len, _, _)| len)
-        .sum()
+    let marker = fixture.workspace.join("ran");
+    fs::remove_file(&marker).unwrap();
+    fixture.run(&args);
+    let report = fixture.report();
+    assert_unit_cache(&report, package, "test_run", "smoke", "hit");
+    assert_unit_cache(&report, package, "compile_test", "smoke", "not_checked");
+    assert!(!marker.exists());
+
+    fixture.run(&["test", "--test", "smoke", "--no-cache-binaries", "--force"]);
+    assert!(marker.exists());
 }
 
 #[test]

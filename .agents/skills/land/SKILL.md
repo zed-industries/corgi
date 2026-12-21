@@ -19,9 +19,10 @@ run the missing checks once before pushing. Reuse existing successful results
 when nothing relevant has changed; do not push with failed checks.
 
 `Cargo.toml` and `Cargo.lock` carry the checked-in version. Landing an ordinary
-commit does not release Corgi: `.github/workflows/test.yml` runs on every branch
-push, including `main`, to populate the debug build and test cache. Never
-invent a per-push version or modify the manifest in CI.
+commit does not release Corgi. `main` reuses a successful Test Corgi push in
+this repository for the exact landed SHA. Without a match, or on an explicit
+rerun of `main`, it runs the full suite and populates the trusted caches.
+Never invent a per-push version or modify the manifest in CI.
 
 If a change bumps the pinned Zig or Metal toolchain, its release assets must
 exist before branch tests and landing. Have a maintainer dispatch
@@ -31,7 +32,11 @@ GitHub release write access. The tag workflow still reads the published
 digests to pin the release binary.
 
 If the changes being landed explicitly bump the package version, verify the
-lockfile agrees. After the landed commit's `main` tests pass, create and push
+lockfile agrees. After verifying the commit reached `main`, run
+`GITHUB_REPOSITORY=zed-industries/corgi GITHUB_SHA=$(git rev-parse HEAD) bash ci/verified-test-run.sh`.
+A returned run URL qualifies even if the tests ran on the topic branch. If
+there is no URL, wait for Test Corgi on the landed SHA to pass before tagging.
+Never use a pre-merge or pre-rebase result for a different SHA. Create and push
 the matching `v<version>` tag on that commit. Check the GitHub remote, not just
 local tags: if the tag exists remotely, require it to point at this commit;
 if only a matching local tag exists, push it. Otherwise create and push it.

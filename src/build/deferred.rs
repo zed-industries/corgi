@@ -33,6 +33,9 @@ impl TestExport {
     ) -> Result<()> {
         let mut tests = Vec::new();
         let mut hits = 0;
+        // With --no-cache-binaries the digest is still available, but the
+        // executable lives only in the compiler's staging directory.
+        let mut sources = BTreeMap::new();
         for (index, unit) in ctx.units.iter().enumerate() {
             if unit.kind != Kind::TestRun {
                 continue;
@@ -46,8 +49,19 @@ impl TestExport {
                 continue;
             }
             let mut bytes = 0;
-            for dep in &result.res.dep_digests {
-                bytes += fs::metadata(ctx.store.cache_path(&dep.artifact_hash))?.len();
+            for dep in &unit.deps {
+                let binary = results[dep.unit]
+                    .get()
+                    .and_then(|compiled| compiled.main.as_ref())
+                    .context("missing test archive input")?;
+                let source = sources.entry(binary.hash.as_str()).or_insert_with(|| {
+                    ctx.action_plans[dep.unit]
+                        .cache_policy
+                        .export_directory()
+                        .map(|dir| dir.join(&binary.name))
+                        .unwrap_or_else(|| ctx.store.cache_path(&binary.hash))
+                });
+                bytes += fs::metadata(source)?.len();
             }
             tests.push((std::cmp::Reverse(bytes), index));
         }
@@ -168,7 +182,10 @@ impl TestExport {
             header.set_size(bytes.len() as u64);
             archive.append_data(&mut header, "manifest.json", bytes.as_slice())?;
             for (path, hash) in shard.files {
-                archive.append_path_with_name(ctx.store.cache_path(&hash), path)?;
+                let source = sources
+                    .get(hash.as_str())
+                    .context("missing archive source")?;
+                archive.append_path_with_name(source, path)?;
             }
             archive.into_inner()?.finish()?;
             super::status!("Archived", "{} harnesses in {filename}", records.len());

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Cache successful test downloads until target/curl-cache is cleared."""
+"""Cache test GETs locally. Only pinned Zig archives can be shared across CI runs."""
 
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 
 def cache_request(arguments):
@@ -44,6 +46,26 @@ def cache_request(arguments):
     return forwarded, output
 
 
+def zig_pin(arguments):
+    # Bootstrap and fixtures rotate mirrors independently. Only share the
+    # archive whose version and host match the checkout's pin.
+    url = next(arg for arg in arguments if arg.startswith(("https://", "http://")))
+    filename = Path(urlsplit(url).path).name
+    if not filename.startswith("zig-aarch64-macos-"):
+        return None
+    source = (Path(__file__).resolve().parents[2] / "src/zig.rs").read_text()
+    version = re.search(r'pub const VERSION: &str = "([^"]+)"', source)
+    pin = re.search(r'platform: "aarch64-macos",\s*sha256: "([a-f0-9]{64})"', source)
+    if version and pin and filename == f"zig-aarch64-macos-{version[1]}.tar.xz":
+        return pin[1]
+    return None
+
+
+def sha256(path):
+    with open(path, "rb") as archive:
+        return hashlib.file_digest(archive, "sha256").hexdigest()
+
+
 def main(arguments):
     request = cache_request(arguments)
     if request is None:
@@ -53,12 +75,16 @@ def main(arguments):
     cache = Path(os.environ.get(
         "CORGI_CURL_CACHE", Path(__file__).resolve().parents[2] / "target" / "curl-cache"
     )).resolve()
+    pin = zig_pin(forwarded) if "CORGI_TEST_ZIG_CACHE" in os.environ else None
+    if pin:
+        cache = Path(os.environ["CORGI_TEST_ZIG_CACHE"])
+        key = pin
     cache.mkdir(parents=True, exist_ok=True)
     artifact = cache / key
     # Lock files persist: unlinking them can create multiple locks for one key.
     with open(cache / (key + ".lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if not artifact.is_file():
+        if not artifact.is_file() or (pin and sha256(artifact) != pin):
             descriptor, temporary = tempfile.mkstemp(prefix=key + ".", suffix=".tmp", dir=cache)
             os.close(descriptor)
             try:
@@ -66,6 +92,9 @@ def main(arguments):
                 status = subprocess.call(["curl", "-q", *forwarded, "--output", temporary])
                 if status:
                     return status
+                if pin and sha256(temporary) != pin:
+                    print("cached-curl: Zig checksum mismatch", file=sys.stderr)
+                    return 1
                 os.replace(temporary, artifact)
             finally:
                 if os.path.exists(temporary):

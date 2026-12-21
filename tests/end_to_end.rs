@@ -1138,7 +1138,16 @@ fn export_tests_defers_execution_and_only_ships_cache_misses() {
         assert_success(&invoke(args), &format!("corgi {args:?}"));
     };
     let export = |dir: &str| run(&["test", "--export-tests", dir, "--shards", "2"]);
-    export("cold");
+    // The archive must include staged harnesses even when the store only
+    // retains their read sets and eventual test results.
+    run(&[
+        "test",
+        "--no-cache-binaries",
+        "--export-tests",
+        "cold",
+        "--shards",
+        "2",
+    ]);
     assert!(!workspace.join("ran").exists());
     export("unconfirmed");
     assert!(workspace.join("unconfirmed/2.tar.zst").exists());
