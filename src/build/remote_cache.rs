@@ -36,7 +36,7 @@ fn is_hash(value: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-fn make_record(
+pub(super) fn make_record(
     ctx: &Ctx,
     index: usize,
     results: &[OnceLock<UnitResult>],
@@ -343,7 +343,7 @@ pub(super) struct PublishEntry {
     pub(super) record: Record,
 }
 
-fn validate_record_structure(record: &Record) -> Result<()> {
+pub(super) fn validate_record_structure(record: &Record) -> Result<()> {
     anyhow::ensure!(is_hash(&record.remote_key), "invalid remote key");
     anyhow::ensure!(is_hash(&record.action_key), "invalid action key");
     anyhow::ensure!(
@@ -559,7 +559,7 @@ pub(super) fn publish_entry(
 /// consumers were compiled against. If a producer already exists in R2 with a
 /// different artifact variant, suppress publishing its dependent closure so
 /// R2 never accumulates an incompatible pair.
-fn publish_entries_in_dependency_order(
+pub(super) fn publish_entries_in_dependency_order(
     cache: &crate::remote::Cache,
     store: &Store,
     entries: &[PublishEntry],

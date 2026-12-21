@@ -167,6 +167,18 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum CacheCommand {
+    /// Cache successes from trusted runners against the original builder's plan
+    ImportTestResults {
+        /// Builder-generated plan.json, not supplied by a runner
+        #[arg(long)]
+        plan: PathBuf,
+        /// One results file from each shard
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Publish successful test actions to the configured remote cache
+        #[arg(long)]
+        upload: bool,
+    },
     /// Upload pending cache entries recorded by `--pending-uploads`
     Upload(CacheUploadArgs),
     /// Set up the project's private cache and local store
@@ -371,6 +383,28 @@ pub struct TestArgs {
     #[arg(long)]
     pub no_run: bool,
 
+    /// Export uncached target harnesses and plan.json to a new directory.
+    /// Host-only tests still run here. Run each shard with `corgi test
+    /// --import-tests FILE --results JSON` in a matching checkout.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["no_run", "filters", "exec_args"])]
+    pub export_tests: Option<PathBuf>,
+
+    /// Identify the runner image and other runtime inputs for result caching
+    #[arg(long, requires = "export_tests")]
+    pub test_environment: Option<String>,
+
+    /// Balance exported test binaries across at most this many archives (default: 1)
+    #[arg(long, requires = "export_tests", value_name = "COUNT")]
+    pub shards: Option<std::num::NonZeroUsize>,
+
+    /// Execute a trusted prebuilt shard, without building or accessing the store
+    #[arg(long, requires = "results", conflicts_with_all = ["BuildArgs", "TargetSelectionArgs", "workspace", "no_run", "export_tests", "force", "filters", "exec_args", "timeout"])]
+    pub import_tests: Option<PathBuf>,
+
+    /// Write the complete shard result to a new file
+    #[arg(long, requires = "import_tests")]
+    pub results: Option<PathBuf>,
+
     /// Run tests even if a successful result is cached
     #[arg(short = 'f', long, visible_alias = "no-cache")]
     pub force: bool,
@@ -496,6 +530,22 @@ mod tests {
             "--older-than",
         ] {
             assert!(help.contains(expected), "help omitted {expected}");
+        }
+    }
+
+    #[test]
+    fn test_exports_require_a_destination_and_do_not_accept_run_filters() {
+        for args in [
+            &["--shards", "2"][..],
+            &["--export-tests", "out", "--shards", "0"],
+            &["--export-tests", "out", "filter"],
+            &["--export-tests", "out", "--", "--ignored"],
+            &["--export-tests", "out", "--no-run"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["corgi", "test"].into_iter().chain(args.iter().copied()))
+                    .is_err()
+            );
         }
     }
 
