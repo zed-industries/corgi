@@ -397,6 +397,11 @@ pub struct TestArgs {
     #[arg(long, requires = "export_tests", value_name = "COUNT")]
     pub shards: Option<std::num::NonZeroUsize>,
 
+    /// Balance shards using previous --results files (repeat for each shard).
+    /// Timings are scheduling hints only and cannot skip tests.
+    #[arg(long, requires = "export_tests", value_name = "FILE")]
+    pub test_timings: Vec<PathBuf>,
+
     /// Execute a trusted prebuilt shard, without building or accessing the store
     #[arg(long, requires = "results", conflicts_with_all = ["BuildArgs", "TargetSelectionArgs", "workspace", "no_run", "export_tests", "force", "filters", "exec_args", "timeout"])]
     pub import_tests: Option<PathBuf>,

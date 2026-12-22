@@ -3,14 +3,14 @@ use anyhow::{ensure, Context, Result};
 use regex::RegexSet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 // Also part of the action key: bump when execution semantics change.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ExecutionTarget {
@@ -32,21 +32,48 @@ pub struct Shard {
 #[derive(Serialize, Deserialize)]
 pub struct ArchivedHarness {
     pub action: String,
+    pub unit: String,
+    pub selection: Selection,
     pub name: String,
     pub cwd: PathBuf,
     pub executable: String,
     pub helpers: BTreeMap<String, String>,
 }
 
+// Always take the complement in one part. Even a completely stale timing
+// file cannot drop newly discovered tests or resurrect removed ones.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum Selection {
+    Only(BTreeSet<String>),
+    Except(BTreeSet<String>),
+}
+
+impl Selection {
+    pub fn includes(&self, name: &str) -> bool {
+        match self {
+            Self::Only(names) => names.contains(name),
+            Self::Except(names) => !names.contains(name),
+        }
+    }
+}
+
+pub fn test_list_digest(names: &BTreeSet<String>) -> Result<String> {
+    Ok(crate::hex(&Sha256::digest(serde_json::to_vec(names)?)))
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct ShardResults {
     pub manifest_sha256: String,
+    pub target: ExecutionTarget,
     pub harnesses: Vec<HarnessResult>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct HarnessResult {
     pub action: String,
+    pub unit: String,
+    pub discovered_sha256: String,
+    pub case_us: BTreeMap<String, u64>,
     pub passed: u64,
     pub failed: Vec<String>,
     pub killed: Vec<String>,
@@ -195,13 +222,21 @@ pub fn run_archive(workspace: &Path, archive: &Path, results: &Path) -> Result<(
             cwd,
             binary_environment,
         };
+        let mut tests = execution.discover(&harness)?;
         let mut result = HarnessResult {
             action: test.action,
+            unit: test.unit,
+            discovered_sha256: test_list_digest(&tests)?,
+            case_us: BTreeMap::new(),
             passed: 0,
             failed: Vec::new(),
             killed: Vec::new(),
         };
-        for outcome in execution.run(&harness, || Ok(()), &mut 0)? {
+        tests.retain(|name| test.selection.includes(name));
+        for outcome in execution.run_selected(&harness, || Ok(()), tests)? {
+            result
+                .case_us
+                .insert(outcome.name.clone(), outcome.elapsed.as_micros() as u64);
             if outcome.killed {
                 result.killed.push(outcome.name);
             } else if outcome.success {
@@ -225,6 +260,7 @@ pub fn run_archive(workspace: &Path, archive: &Path, results: &Path) -> Result<(
         file.as_file_mut(),
         &ShardResults {
             manifest_sha256,
+            target: shard.target,
             harnesses,
         },
     )?;

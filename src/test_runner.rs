@@ -167,6 +167,12 @@ impl Execution<'_> {
         discovery_ns: &mut u64,
     ) -> Result<Vec<TestOutcome>> {
         let start = Instant::now();
+        let tests = self.discover(harness)?;
+        *discovery_ns = start.elapsed().as_nanos() as u64;
+        self.run_selected(harness, acquire, tests)
+    }
+
+    fn discover(&self, harness: &TestHarness) -> Result<BTreeSet<String>> {
         let mut tests = harness.list(false)?;
         let ignored = harness.list(true)?;
         if self.arguments.iter().any(|arg| arg == "--ignored") {
@@ -175,7 +181,15 @@ impl Execution<'_> {
             tests.retain(|name| !ignored.contains(name));
         }
         tests.retain(|name| matches_test_filters(self.filters, name));
-        *discovery_ns = start.elapsed().as_nanos() as u64;
+        Ok(tests)
+    }
+
+    fn run_selected<T>(
+        &self,
+        harness: &TestHarness,
+        acquire: impl Fn() -> Result<T> + Sync,
+        tests: BTreeSet<String>,
+    ) -> Result<Vec<TestOutcome>> {
         let count = tests.len();
         if count > 0 {
             eprintln!("{:>12} {count} tests in {}", "Running", harness.name);

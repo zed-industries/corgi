@@ -245,6 +245,7 @@ fn real_main() -> Result<()> {
                             directory: directory.clone(),
                             shards: args.shards.unwrap_or(std::num::NonZeroUsize::MIN),
                             environment: args.test_environment.clone(),
+                            timings: args.test_timings.clone(),
                         })
                 }
                 _ => None,

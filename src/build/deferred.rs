@@ -1,20 +1,23 @@
 //! Only the builder owns action records. A trusted runner returns counts bound
 //! to the exact shard it ran, never cache entries or a list of keys to publish.
 use super::{remote_cache, ActionSpec, Ctx, DependencyRole, Kind, Store, TestResult, UnitResult};
-use crate::test_runner::{ArchivedHarness, Shard, ShardResults, PROTOCOL};
+use crate::test_runner::{test_list_digest, ArchivedHarness, Shard, ShardResults, PROTOCOL};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, OnceLock};
+
+mod schedule;
 
 #[derive(Clone)]
 pub struct TestExport {
     pub directory: PathBuf,
     pub shards: NonZeroUsize,
     pub environment: Option<String>,
+    pub timings: Vec<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,23 +66,20 @@ impl TestExport {
                 });
                 bytes += fs::metadata(source)?.len();
             }
-            tests.push((std::cmp::Reverse(bytes), index));
+            tests.push((index, bytes));
         }
         ensure!(
             ctx.units.iter().any(|u| u.kind == Kind::TestRun),
             "no tests found"
         );
-        let count = self.shards.get().min(tests.len());
-        let mut shards = vec![(0u64, Vec::new()); count];
-        tests.sort_unstable();
-        for (std::cmp::Reverse(bytes), index) in tests {
-            let shard = shards
-                .iter_mut()
-                .min_by_key(|(total, _)| *total)
-                .context("no shards")?;
-            shard.0 += bytes;
-            shard.1.push(index);
-        }
+        let target = ctx
+            .test_options
+            .deferred
+            .as_ref()
+            .context("missing execution target")?;
+        let history = schedule::read_history(&self.timings, target)?;
+        let shards = schedule::plan(tests, &ctx.report_unit_keys, &history, self.shards.get());
+        let count = shards.len();
         let mut plan = Plan {
             namespace: crate::remote::NAMESPACE.into(),
             store_root: ctx.store.root.clone(),
@@ -100,21 +100,17 @@ impl TestExport {
         let mut export_id = String::new();
         ctx.report
             .update(|report| export_id.clone_from(&report.run.id));
-        for (number, (_, indices)) in shards.into_iter().enumerate() {
+        for (number, indices) in shards.into_iter().enumerate() {
             let filename = format!("{}.tar.zst", number + 1);
             let mut shard = Shard {
-                target: ctx
-                    .test_options
-                    .deferred
-                    .clone()
-                    .context("missing execution target")?,
+                target: target.clone(),
                 export_id: export_id.clone(),
                 defaults: defaults.to_vec(),
                 files: BTreeMap::new(),
                 harnesses: Vec::new(),
             };
             let mut records = Vec::new();
-            for index in indices {
+            for (index, selection) in indices {
                 let unit = &ctx.units[index];
                 let package = &ctx.meta.packages[unit.pkg];
                 let result = results[index].get().context("missing deferred test")?;
@@ -161,6 +157,8 @@ impl TestExport {
                 }
                 shard.harnesses.push(ArchivedHarness {
                     action: result.action.key.clone(),
+                    unit: ctx.report_unit_keys[index].clone(),
+                    selection,
                     name: format!("{}::{}", package.name, unit.target.name),
                     cwd: package.root().strip_prefix(&ctx.workspace_root)?.to_owned(),
                     executable,
@@ -211,8 +209,9 @@ pub fn import_test_results(
         plan.namespace == crate::remote::NAMESPACE && plan.store_root == store.root,
         "test plan belongs to another cache"
     );
-    let mut entries = Vec::new();
-    let mut failures = 0;
+    // A split action still owns exactly one cache entry. Validate all parts
+    // against the full discovered list before publishing any passes.
+    let mut actions = BTreeMap::new();
     for file in files {
         let receipt: ShardResults = serde_json::from_reader(File::open(file)?)?;
         let records = plan
@@ -223,7 +222,7 @@ pub fn import_test_results(
             records.len() == receipt.harnesses.len(),
             "incomplete shard results"
         );
-        for (mut record, result) in records.into_iter().zip(receipt.harnesses) {
+        for (record, result) in records.into_iter().zip(receipt.harnesses) {
             remote_cache::validate_record_structure(&record)?;
             ensure!(
                 matches!(&record.spec, ActionSpec::TestRun(spec)
@@ -235,20 +234,49 @@ pub fn import_test_results(
                     && record.result.bs.is_none(),
                 "unexpected test action"
             );
-            if !result.failed.is_empty() || !result.killed.is_empty() {
-                failures += 1;
-                continue;
+            ensure!(
+                result
+                    .case_us
+                    .len()
+                    .checked_sub(result.failed.len() + result.killed.len())
+                    .is_some_and(|passed| result.passed == passed as u64),
+                "inconsistent test count"
+            );
+            let (_, digest, names, failed) = actions.entry(result.action).or_insert_with(|| {
+                (
+                    record,
+                    result.discovered_sha256.clone(),
+                    BTreeSet::new(),
+                    false,
+                )
+            });
+            ensure!(
+                *digest == result.discovered_sha256,
+                "test lists differ between shards"
+            );
+            for name in result.case_us.into_keys() {
+                ensure!(names.insert(name), "duplicate test across shards");
             }
-            record.result.test_result = Some(TestResult {
-                test_count: result.passed,
-            });
-            entries.push(remote_cache::PublishEntry {
-                label: result.action,
-                record,
-            });
+            *failed |= !result.failed.is_empty() || !result.killed.is_empty();
         }
     }
     ensure!(plan.shards.is_empty(), "missing shard results");
+    let mut entries = Vec::new();
+    let mut failures = 0;
+    for (label, (mut record, digest, names, failed)) in actions {
+        ensure!(
+            test_list_digest(&names)? == digest,
+            "incomplete test coverage"
+        );
+        if failed {
+            failures += 1;
+            continue;
+        }
+        record.result.test_result = Some(TestResult {
+            test_count: names.len() as u64,
+        });
+        entries.push(remote_cache::PublishEntry { label, record });
+    }
     // Validate the entire batch before making any success visible.
     for entry in &entries {
         let record = &entry.record;

@@ -1235,6 +1235,87 @@ fn export_tests_defers_execution_and_only_ships_cache_misses() {
 }
 
 #[test]
+fn split_test_receipts_require_complete_disjoint_coverage_before_caching() {
+    let directory = TestDirectory::new("split-harness");
+    let workspace = &directory.path;
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::copy("rust-toolchain.toml", workspace.join("rust-toolchain.toml")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname=\"split\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    )
+    .unwrap();
+    let source = workspace.join("src/lib.rs");
+    fs::write(&source, "#[test] fn a() {} #[test] fn b() {}").unwrap();
+    let invoke = |args: &[&str]| {
+        corgi_command()
+            .current_dir(workspace)
+            .env("CORGI_STORE", directory.fallback_store_path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let run = |args: &[&str]| assert_success(&invoke(args), &format!("corgi {args:?}"));
+    run(&["test", "--export-tests", "cold"]);
+    run(&[
+        "test",
+        "--import-tests",
+        "cold/1.tar.zst",
+        "--results",
+        "history.json",
+    ]);
+    fs::write(
+        &source,
+        "#[test] fn a() {} #[test] fn b() {} #[test] fn c() {}",
+    )
+    .unwrap();
+    run(&[
+        "test",
+        "--export-tests",
+        "split",
+        "--shards",
+        "2",
+        "--test-timings",
+        "history.json",
+    ]);
+    for part in [1, 2] {
+        run(&[
+            "test",
+            "--import-tests",
+            &format!("split/{part}.tar.zst"),
+            "--results",
+            &format!("{part}.json"),
+        ]);
+    }
+    let mut receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(workspace.join("1.json")).unwrap()).unwrap();
+    let harness = &mut receipt["harnesses"][0];
+    let cases = harness["case_us"].as_object_mut().unwrap();
+    assert!(!cases.is_empty());
+    cases.clear();
+    harness["passed"] = 0.into();
+    fs::write(workspace.join("incomplete.json"), receipt.to_string()).unwrap();
+    let import = |first| {
+        invoke(&[
+            "cache",
+            "import-test-results",
+            "--plan",
+            "split/plan.json",
+            first,
+            "2.json",
+        ])
+    };
+    let rejected = import("incomplete.json");
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("incomplete test coverage"));
+    run(&["test", "--export-tests", "retry"]);
+    assert!(workspace.join("retry/1.tar.zst").exists());
+    assert_success(&import("1.json"), "import complete split results");
+    run(&["test", "--export-tests", "warm"]);
+    assert!(!workspace.join("warm/1.tar.zst").exists());
+}
+
+#[test]
 fn uncached_binaries_export_without_retaining_the_link() {
     let directory = TestDirectory::new("uncached-binaries");
     let workspace = directory.path.join("workspace");
