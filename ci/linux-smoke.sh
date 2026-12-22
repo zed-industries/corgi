@@ -2,7 +2,8 @@
 set -euo pipefail
 
 temp_root="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/corgi-linux-smoke.XXXXXX")"
-trap 'rm -rf "$temp_root"' EXIT
+# On an early failure, let outstanding work finish before removing its store.
+trap 'wait; rm -rf "$temp_root"' EXIT
 unset CORGI_RUST_TOOLCHAIN CORGI_CC CORGI_NATIVE_RUNTIME_ROOTS
 
 # Reuse bootstrap dependencies, but make the checkout compile its own binary.
@@ -14,6 +15,13 @@ test "$("$self_bin" --version)" = "$(./target/debug/corgi --version)"
 
 # Sandbox probes and SDK checks must still start with an empty fixture store.
 export CORGI_STORE="$temp_root/store"
+
+# Fetch the SDK outside the checkout in a separate store while the first
+# native build installs Rust and Zig. Only the SDK, not xwin, is copied below.
+seed="$temp_root/seed"
+(cd "$temp_root" && CORGI_STORE="$seed" "$self_bin" fetch --windows-sdk) &
+sdk_pid=$!
+
 fixture="$temp_root/native-fixture"
 mkdir -p "$fixture/src"
 cp rust-toolchain.toml "$fixture/"
@@ -84,60 +92,64 @@ mkdir "$temp_root/host-bin"
 ln -s /usr/bin/false "$temp_root/host-bin/sh"
 result="$(cd "$fixture" && PATH="$temp_root/host-bin:$PATH" "$self_bin" run --target-dir "$temp_root/fixture-target")"
 test "$result" = "42"
-result="$(cd "$fixture" && "$self_bin" run --target-dir "$temp_root/fixture-target" 2>"$temp_root/warm.log")"
-test "$result" = "42"
-grep -F '— 0 executed,' "$temp_root/warm.log"
 
-# The Rust triple is unchanged, but both native headers and linking must honor
-# the requested glibc version rather than reusing the host's Zig runtime.
-for minor in 31 28 31; do
-  result="$(cd "$fixture" && "$self_bin" run \
-    --target "x86_64-unknown-linux-gnu.2.$minor" \
-    --target-dir "$temp_root/fixture-target" -- glibc)"
-  test "$result" = "$minor"
-done
+# Rust and Zig are now installed. Keep the cache probes ordered, but run
+# the Unix checks alongside Windows, which has its own workspaces and targets.
+(
+  result="$(cd "$fixture" && "$self_bin" run --target-dir "$temp_root/fixture-target" 2>"$temp_root/warm.log")"
+  test "$result" = "42"
+  grep -F '— 0 executed,' "$temp_root/warm.log"
 
-# Build scripts must remain host executables when the target architecture changes.
-(cd "$fixture" && "$self_bin" build \
-  --target aarch64-unknown-linux-gnu.2.31 \
-  --target-dir "$temp_root/cross-target")
-readelf -h "$temp_root/cross-target/aarch64-unknown-linux-gnu/debug/native-fixture" \
-  | grep -q 'Machine:.*AArch64'
+  # The Rust triple is unchanged, but both native headers and linking must honor
+  # the requested glibc version rather than reusing the host's Zig runtime.
+  for minor in 31 28 31; do
+    result="$(cd "$fixture" && "$self_bin" run \
+      --target "x86_64-unknown-linux-gnu.2.$minor" \
+      --target-dir "$temp_root/fixture-target" -- glibc)"
+    test "$result" = "$minor"
+  done
 
-# A generic function is emitted in the caller's compilation unit, but its
-# line table must still point to the defining crate, not app/dep/src/lib.rs.
-symbols="$temp_root/symbols"
-mkdir -p "$symbols"/{app,dep}/src
-cp rust-toolchain.toml "$symbols/"
-cat > "$symbols/Cargo.toml" <<'EOF'
+  # Build scripts must remain host executables when the target architecture changes.
+  (cd "$fixture" && "$self_bin" build \
+    --target aarch64-unknown-linux-gnu.2.31 \
+    --target-dir "$temp_root/cross-target")
+  readelf -h "$temp_root/cross-target/aarch64-unknown-linux-gnu/debug/native-fixture" \
+    | grep -q 'Machine:.*AArch64'
+
+  # A generic function is emitted in the caller's compilation unit, but its
+  # line table must still point to the defining crate, not app/dep/src/lib.rs.
+  symbols="$temp_root/symbols"
+  mkdir -p "$symbols"/{app,dep}/src
+  cp rust-toolchain.toml "$symbols/"
+  cat > "$symbols/Cargo.toml" <<'EOF'
 [workspace]
 members = ["app", "dep"]
 resolver = "2"
 EOF
-for package in app dep; do
-  printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$package" > "$symbols/$package/Cargo.toml"
-done
-printf '[dependencies]\ndep = { path = "../dep" }\n' >> "$symbols/app/Cargo.toml"
-echo 'fn main() { dep::symbol_probe(42); }' > "$symbols/app/src/main.rs"
-echo '#[inline(never)] pub fn symbol_probe<T: std::fmt::Debug>(value: T) { println!("{value:?}"); }' > "$symbols/dep/src/lib.rs"
-(
-  cd "$symbols"
-  cargo generate-lockfile --offline
-  "$self_bin" build -p app
-  address=$(nm target/debug/app | awk '/symbol_probe/ {print $1}')
-  location=$(addr2line -e target/debug/app "$address")
-  test "$(realpath "${location%:*}")" = "$symbols/dep/src/lib.rs" || {
-    echo "unexpected source location for dep::symbol_probe: $location" >&2
-    exit 1
-  }
-)
+  for package in app dep; do
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$package" > "$symbols/$package/Cargo.toml"
+  done
+  printf '[dependencies]\ndep = { path = "../dep" }\n' >> "$symbols/app/Cargo.toml"
+  echo 'fn main() { dep::symbol_probe(42); }' > "$symbols/app/src/main.rs"
+  echo '#[inline(never)] pub fn symbol_probe<T: std::fmt::Debug>(value: T) { println!("{value:?}"); }' > "$symbols/dep/src/lib.rs"
+  (
+    cd "$symbols"
+    cargo generate-lockfile --offline
+    "$self_bin" build -p app
+    address=$(nm target/debug/app | awk '/symbol_probe/ {print $1}')
+    location=$(addr2line -e target/debug/app "$address")
+    test "$(realpath "${location%:*}")" = "$symbols/dep/src/lib.rs" || {
+      echo "unexpected source location for dep::symbol_probe: $location" >&2
+      exit 1
+    }
+  )
 
-# Cross-compiling from Linux to macOS uses the pinned macOS SDK, Zig clang,
-# Rust's ld64.lld, and Darwin compiler-rt without host Xcode or Metal.
-darwin_fixture="$temp_root/darwin-fixture"
-mkdir -p "$darwin_fixture/src"
-cp rust-toolchain.toml "$darwin_fixture/"
-cat > "$darwin_fixture/Cargo.toml" <<'EOF'
+  # Cross-compiling from Linux to macOS uses the pinned macOS SDK, Zig clang,
+  # Rust's ld64.lld, and Darwin compiler-rt without host Xcode or Metal.
+  darwin_fixture="$temp_root/darwin-fixture"
+  mkdir -p "$darwin_fixture/src"
+  cp rust-toolchain.toml "$darwin_fixture/"
+  cat > "$darwin_fixture/Cargo.toml" <<'EOF'
 [package]
 name = "darwin-fixture"
 version = "0.1.0"
@@ -146,15 +158,15 @@ edition = "2021"
 [profile.release]
 strip = "symbols"
 EOF
-cat > "$darwin_fixture/corgi.toml" <<'EOF'
+  cat > "$darwin_fixture/corgi.toml" <<'EOF'
 [extra-inputs]
 darwin-fixture = ["answer.c"]
 EOF
-cat > "$darwin_fixture/answer.c" <<'EOF'
+  cat > "$darwin_fixture/answer.c" <<'EOF'
 #include <stdint.h>
 int32_t darwin_answer(void) { return 42; }
 EOF
-cat > "$darwin_fixture/build.rs" <<'EOF'
+  cat > "$darwin_fixture/build.rs" <<'EOF'
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
@@ -174,7 +186,7 @@ fn main() {
     println!("cargo::rustc-link-arg={}", object.display());
 }
 EOF
-cat > "$darwin_fixture/src/main.rs" <<'EOF'
+  cat > "$darwin_fixture/src/main.rs" <<'EOF'
 unsafe extern "C" {
     fn darwin_answer() -> i32;
 }
@@ -184,22 +196,24 @@ fn main() {
 }
 EOF
 
-cargo generate-lockfile --offline --manifest-path "$darwin_fixture/Cargo.toml"
-for profile_flag in "" "--release"; do
-  (cd "$darwin_fixture" && "$self_bin" build \
-    --target aarch64-apple-darwin \
-    ${profile_flag:+$profile_flag} \
-    --target-dir "$temp_root/darwin-target")
-done
-for profile_dir in debug release; do
-  python3 - "$temp_root/darwin-target/aarch64-apple-darwin/$profile_dir/darwin-fixture" <<'EOF'
+  cargo generate-lockfile --offline --manifest-path "$darwin_fixture/Cargo.toml"
+  for profile_flag in "" "--release"; do
+    (cd "$darwin_fixture" && "$self_bin" build \
+      --target aarch64-apple-darwin \
+      ${profile_flag:+$profile_flag} \
+      --target-dir "$temp_root/darwin-target")
+  done
+  for profile_dir in debug release; do
+    python3 - "$temp_root/darwin-target/aarch64-apple-darwin/$profile_dir/darwin-fixture" <<'EOF'
 import pathlib, struct, sys
 data = pathlib.Path(sys.argv[1]).read_bytes()
 magic, cputype = struct.unpack_from("<II", data, 0)
 assert magic == 0xFEEDFACF, f"expected 64-bit Mach-O magic, got {magic:#x}"
 assert cputype == 0x0100000C, f"expected ARM64 cputype, got {cputype:#x}"
 EOF
-done
+  done
+) &
+unix_pid=$!
 
 # Cross-compiling from Linux to Windows MSVC uses xwin's pinned Windows SDK and
 # CRT, Zig clang-cl, zig rc, and Rust's lld-link without a Windows host.
@@ -306,10 +320,7 @@ fn main() {
 EOF
 
 cargo generate-lockfile --offline --manifest-path "$windows_fixture/Cargo.toml"
-# A runner image can seed a fresh store with just the SDK, without xwin
-# or a checkout. Both Windows targets must use it without another install.
-seed="$temp_root/seed"
-(cd "$temp_root" && CORGI_STORE="$seed" "$self_bin" fetch --windows-sdk)
+wait "$sdk_pid"
 cp -a "$seed"/tools/windows-sdk-* "$CORGI_STORE/tools/"
 for win_target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
   for profile_flag in "" "--release"; do
@@ -421,3 +432,5 @@ case "$result" in
   1.*) ;;
   *) echo "unexpected zlib version: $result" >&2; exit 1 ;;
 esac
+
+wait "$unix_pid"
