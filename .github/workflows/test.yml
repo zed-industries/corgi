@@ -123,6 +123,31 @@ jobs:
       - name: Check the packaged Corgi in the default dev shell
         run: nix develop --command corgi --version
 
+  nix-writer-dry-run:
+    runs-on: ubuntu-24.04
+    env:
+      CORGI_STORE: /cache/corgi
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: |
+          sudo mkdir -p /cache
+          sudo mkdir "$CORGI_STORE"
+          sudo chown "$(id -u)" "$CORGI_STORE"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          unshare -Ur true
+      - env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: cargo build --locked --bin corgi
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+      - run: |
+          nix develop .#integration --command ./target/debug/corgi test --locked \
+            --test end_to_end --no-run --target-dir "$RUNNER_TEMP/out" \
+            --pending-uploads "$RUNNER_TEMP/build.json"
+          jq -r '.entries[] | "comparison: \(.record.remote_key) \(.label)"' "$RUNNER_TEMP/build.json"
+
   linux-integration:
     needs: verified
     if: ${{ !cancelled() && !needs.verified.outputs.run }}
@@ -152,7 +177,10 @@ jobs:
       - name: Run end-to-end tests
         # Linux does not support a store shared between tests yet, so each
         # test uses its own.
-        run: nix develop .#integration --command ./target/debug/corgi test --test end_to_end --force
+        run: |
+          nix develop .#integration --command ./target/debug/corgi test --test end_to_end --force \
+            --pending-uploads "$RUNNER_TEMP/reader.json"
+          jq -r '.entries[] | "comparison: \(.record.remote_key) \(.label)"' "$RUNNER_TEMP/reader.json"
 
   linux-smoke:
     needs: verified
