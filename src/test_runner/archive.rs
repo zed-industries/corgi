@@ -1,4 +1,4 @@
-use super::{Execution, TestHarness};
+use super::{spawn_retrying_busy, Execution, TestHarness};
 use anyhow::{ensure, Context, Result};
 use regex::RegexSet;
 use serde::{Deserialize, Serialize};
@@ -201,7 +201,12 @@ pub fn run_archive(workspace: &Path, archive: &Path, results: &Path) -> Result<(
             failed: Vec::new(),
             killed: Vec::new(),
         };
-        for outcome in execution.run(&harness, || Ok(()), &mut 0)? {
+        for outcome in execution.run(
+            &harness,
+            || Ok(()),
+            |_, command| spawn_retrying_busy(command),
+            &mut 0,
+        )? {
             if outcome.killed {
                 result.killed.push(outcome.name);
             } else if outcome.success {

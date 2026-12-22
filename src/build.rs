@@ -63,6 +63,7 @@ fn terminal_color_policy() {
     assert!(!color_enabled(Some("never"), true, Some("xterm-256color")));
 }
 
+pub(crate) mod capacity;
 mod cargo_messages;
 mod compiler_race;
 mod deferred;
@@ -607,12 +608,12 @@ pub struct Ctx {
     no_export: bool,
     /// Effective per-unit incremental mode, shared by identity planning and execution.
     incremental: Vec<bool>,
-    /// GNU-make jobserver: caps machine-wide compiler parallelism at
-    /// `jobs`. rustc gates its LLVM codegen threads on it natively, and
-    /// build scripts inherit it (cc/cmake/make all cooperate) — without
-    /// it, N concurrent rustcs each assume they own every core.
-    jobserver: jobserver::Client,
-    /// Token count of `jobserver`; see `config::jobs`.
+    /// CPU capacity for compilers, build scripts, and tests, at most `jobs`
+    /// units. rustc gates its LLVM codegen threads on the jobserver it is
+    /// given, and build scripts inherit it (cc/cmake/make all cooperate) —
+    /// without it, N concurrent rustcs each assume they own every core.
+    capacity: capacity::Capacity,
+    /// Units of `capacity` this process may hold; see `config::jobs`.
     jobs: usize,
     /// Per-unit identity (16 hex chars): pkg, crate, kind, platform,
     /// effective profile flags, features, dep identities — source-free, so
@@ -1153,6 +1154,19 @@ impl Ctx {
         self.remote
             .as_ref()
             .is_some_and(crate::remote::Cache::can_read)
+    }
+
+    /// The jobserver compilers and build scripts may use directly. Without
+    /// one, they run under `compiler_race::run`, which holds their capacity
+    /// as a job: a remote result may supersede them, or the broker may move
+    /// their spare units to other processes.
+    fn direct_jobserver(&self) -> Option<&jobserver::Client> {
+        match &self.capacity {
+            capacity::Capacity::Process(jobserver) if !self.remote_reads_enabled() => {
+                Some(jobserver)
+            }
+            capacity::Capacity::Process(_) | capacity::Capacity::Shared(_) => None,
+        }
     }
 
     fn check_action_needed(&self, index: usize) -> Result<()> {
@@ -7384,7 +7398,7 @@ fn build_inner(
         timings,
         no_export,
         incremental,
-        jobserver: jobserver::Client::new(jobs).context("creating jobserver")?,
+        capacity: capacity::Capacity::new(jobs)?,
         jobs,
         idents,
         action_plans: Vec::new(),
@@ -7606,7 +7620,12 @@ fn build_inner(
                             })
                             .start_ns;
                     });
-                    run_opaque_tests(&opaque_test_executables, &exec_args, test_timeout)?;
+                    run_opaque_tests(
+                        &ctx.capacity,
+                        &opaque_test_executables,
+                        &exec_args,
+                        test_timeout,
+                    )?;
                     finish_report_stage(&recorder, "test", test_stage_start);
                 }
             }
@@ -8977,6 +8996,7 @@ fn run_benchmarks(benchmarks: &[BenchmarkExecutable], exec_args: &[String]) -> R
 }
 
 fn run_opaque_tests(
+    capacity: &capacity::Capacity,
     executables: &[BenchmarkExecutable],
     exec_args: &[String],
     timeout: Option<Duration>,
@@ -8988,9 +9008,12 @@ fn run_opaque_tests(
             .current_dir(&executable.cwd)
             .envs(executable.binary_environment.iter().cloned());
         command.args(exec_args);
-        let mut child = spawn_retrying_busy(&mut command)
+        let mut job = capacity.job(capacity::Kind::Test, || Ok(()))?;
+        let mut child = job
+            .spawn(&mut command)
             .with_context(|| format!("running test {}", executable.name))?;
         let (status, killed) = wait_for_test(&mut child, timeout)?;
+        drop(job);
         if killed {
             bail!(
                 "test {} timed out after {:.3}s",
@@ -9093,7 +9116,8 @@ fn run_test_action(
     let started = Instant::now();
     let outcomes = execution.run(
         &harness,
-        || ctx.jobserver.acquire().context("acquiring test job token"),
+        || ctx.capacity.job(capacity::Kind::Test, || Ok(())),
+        capacity::Job::spawn,
         &mut report.discovery_ns,
     );
     report.duration_ns = (started.elapsed().as_nanos() as u64).saturating_sub(report.discovery_ns);
@@ -9269,6 +9293,7 @@ mod test_runner_tests {
             &["--ignored".to_string()],
             Some(Duration::from_millis(50)),
             captures.path(),
+            |command| command.spawn(),
         )
         .unwrap();
 
@@ -9287,6 +9312,7 @@ mod test_runner_tests {
             &["--ignored".to_string()],
             None,
             captures.path(),
+            |command| command.spawn(),
         )
         .unwrap();
 
@@ -11256,7 +11282,7 @@ fn run_rustc_streaming(
         }
         Ok(())
     };
-    let success = if ctx.remote_reads_enabled() {
+    let success = if ctx.direct_jobserver().is_none() {
         fs::File::create(stderr_path)?;
         let mut reader = std::io::BufReader::new(fs::File::open(stderr_path)?);
         let mut partial = Vec::new();
@@ -11273,7 +11299,7 @@ fn run_rustc_streaming(
         cmd.stdout(Stdio::null());
         let (success, _) = compiler_race::run(
             cmd,
-            &ctx.jobserver,
+            &ctx.capacity,
             || {
                 ctx.check_action_needed(uidx)?;
                 if let Some(race) = race {
@@ -12641,15 +12667,12 @@ fn compile(
     // One token per running compiler (its implicit thread); rustc acquires
     // more from the shared pool for extra codegen threads and releases
     // them as codegen units finish.
-    let job_token = if !ctx.remote_reads_enabled() {
-        ctx.jobserver.configure(&mut cmd);
-        Some(
-            ctx.jobserver
-                .acquire()
-                .context("acquiring jobserver token")?,
-        )
-    } else {
-        None
+    let job_token = match ctx.direct_jobserver() {
+        Some(jobserver) => {
+            jobserver.configure(&mut cmd);
+            Some(jobserver.acquire().context("acquiring jobserver token")?)
+        }
+        None => None,
     };
     let dep_file = outdir.join(format!("{crate_name}-{ef16}.d"));
     let finalize_action = || {
@@ -12679,11 +12702,11 @@ fn compile(
             race,
             &scratch.join("compiler.stderr"),
         )?
-    } else if ctx.remote_reads_enabled() {
+    } else if ctx.direct_jobserver().is_none() {
         cmd.stdout(Stdio::null());
         let (success, stderr) = compiler_race::run(
             &mut cmd,
-            &ctx.jobserver,
+            &ctx.capacity,
             || {
                 ctx.check_action_needed(uidx)?;
                 if let Some(race) = race {
@@ -13260,12 +13283,23 @@ fn run_build_script(
         status!("Exec", "{cmd:?}");
     }
     let execution_started = Instant::now();
-    let (success, stdout, stderr) = if ctx.remote_reads_enabled() {
+    let (success, stdout, stderr) = if let Some(jobserver) = ctx.direct_jobserver() {
+        jobserver.configure(&mut cmd);
+        let _job_token = jobserver.acquire().context("acquiring jobserver token")?;
+        let out = cmd
+            .output()
+            .with_context(|| format!("running build script for {}", pkg.name))?;
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    } else {
         let stdout_path = scratch.join("build-script.stdout");
         cmd.stdout(fs::File::create(&stdout_path)?);
         let (success, stderr) = compiler_race::run(
             &mut cmd,
-            &ctx.jobserver,
+            &ctx.capacity,
             || {
                 ctx.check_action_needed(uidx)?;
                 if let Some(race) = race {
@@ -13279,20 +13313,6 @@ fn run_build_script(
             success,
             String::from_utf8_lossy(&fs::read(stdout_path)?).into_owned(),
             stderr,
-        )
-    } else {
-        ctx.jobserver.configure(&mut cmd);
-        let _job_token = ctx
-            .jobserver
-            .acquire()
-            .context("acquiring jobserver token")?;
-        let out = cmd
-            .output()
-            .with_context(|| format!("running build script for {}", pkg.name))?;
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
     phases.rustc_ns = execution_started.elapsed().as_nanos() as u64;

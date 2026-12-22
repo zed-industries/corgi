@@ -130,6 +130,12 @@ fn real_main() -> Result<()> {
     if zig::is_linker_invocation(&argv) {
         return zig::run_linker_invocation(&argv);
     }
+    if argv
+        .get(1)
+        .is_some_and(|arg| arg == build::capacity::BROKER_FLAG)
+    {
+        return build::capacity::run_broker(&argv[2..]);
+    }
     curl::init();
     let had_argument_delimiter = argv.iter().any(|arg| arg == "--");
     let invocation_dir = match cli::invocation_directory(&argv) {
