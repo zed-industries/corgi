@@ -57,6 +57,13 @@ impl RequestTimeouts {
         max_time: Some(Duration::from_secs(30)),
     };
 
+    // An optional hint isn't worth waiting for libcurl's next idle progress
+    // callback when the compiler has already finished.
+    const READ_SET_INDEX: Self = Self {
+        max_time: Some(Duration::from_millis(500)),
+        ..Self::METADATA
+    };
+
     const DOWNLOAD_BLOB: Self = Self {
         low_speed_limit: 1024,
         low_speed_time: Duration::from_secs(30),
@@ -310,26 +317,94 @@ impl Cache {
     pub fn fetch_record(&self, key: &str, cancel: &AtomicBool) -> Result<Option<Vec<u8>>> {
         ensure!(self.can_read(), "remote cache reads disabled");
         validate_hash(key)?;
+        let bytes = self.fetch_metadata(
+            &self.read_url(&format!("actions/{key}.json")),
+            self.read_credentials(),
+            cancel,
+            RequestTimeouts::METADATA,
+        )?;
+        if let Some(bytes) = &bytes {
+            serde_json::from_slice::<serde_json::Value>(bytes)
+                .context("invalid remote record JSON")?;
+        }
+        Ok(bytes)
+    }
+
+    fn fetch_metadata(
+        &self,
+        url: &str,
+        credentials: Option<&Credentials>,
+        cancel: &AtomicBool,
+        timeouts: RequestTimeouts,
+    ) -> Result<Option<Vec<u8>>> {
         let tmp = Temporary::new(&std::env::temp_dir())?;
         let status = self.request(
             "GET",
-            &self.read_url(&format!("actions/{key}.json")),
+            url,
             &tmp.0,
             None,
-            self.read_credentials(),
+            credentials,
             MAX_RECORD,
             cancel,
             &[],
-            RequestTimeouts::METADATA,
+            timeouts,
         )?;
         if status == 404 {
             return Ok(None);
         }
         ensure!(status == 200, "R2 record returned HTTP {status}");
-        let bytes = fs::read(&tmp.0)?;
-        serde_json::from_slice::<serde_json::Value>(&bytes)
-            .context("invalid remote record JSON")?;
-        Ok(Some(bytes))
+        Ok(Some(fs::read(&tmp.0)?))
+    }
+
+    pub fn fetch_read_sets(&self, key: &str, cancel: &AtomicBool) -> Result<Option<Vec<u8>>> {
+        ensure!(self.can_read(), "remote cache reads disabled");
+        validate_hash(key)?;
+        self.fetch_metadata(
+            &self.read_url(&format!("read-sets/{key}.json.zst")),
+            self.read_credentials(),
+            cancel,
+            RequestTimeouts::READ_SET_INDEX,
+        )
+    }
+
+    /// Merge only against the write bucket. Public read endpoints can be stale
+    /// or belong to a different cache entirely.
+    pub fn update_read_sets(
+        &self,
+        key: &str,
+        cancel: &AtomicBool,
+        merge: impl FnOnce(Option<&[u8]>) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        validate_hash(key)?;
+        let config = WriteConfig::from_env()?;
+        let url = config.object_url(&format!("read-sets/{key}.json.zst"));
+        let previous = self.fetch_metadata(
+            &url,
+            Some(&config.credentials),
+            cancel,
+            RequestTimeouts::READ_SET_INDEX,
+        )?;
+        let bytes = merge(previous.as_deref())?;
+        ensure!(bytes.len() as u64 <= MAX_RECORD, "read-set index too large");
+        let input = Temporary::new(&std::env::temp_dir())?;
+        fs::write(&input.0, bytes)?;
+        let output = Temporary::new(&std::env::temp_dir())?;
+        let status = self.request(
+            "PUT",
+            &url,
+            &output.0,
+            Some(&input.0),
+            Some(&config.credentials),
+            MAX_RECORD,
+            cancel,
+            &[("Content-Type", "application/zstd")],
+            RequestTimeouts::READ_SET_INDEX,
+        )?;
+        ensure!(
+            (200..300).contains(&status),
+            "R2 index upload returned HTTP {status}"
+        );
+        Ok(())
     }
 
     /// Verify a blob, downloading, decompressing, and atomically installing it only if needed.
@@ -702,7 +777,7 @@ impl Cache {
             .arg(output)
             .args(["--write-out", "%{http_code}", "--url", url]);
         if let Some(max_time) = timeouts.max_time {
-            command.args(["--max-time", &max_time.as_secs().max(1).to_string()]);
+            command.args(["--max-time", &max_time.as_secs_f64().to_string()]);
         }
         for (name, value) in headers {
             command.args(["--header", &format!("{name}: {value}")]);

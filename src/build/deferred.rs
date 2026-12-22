@@ -268,6 +268,7 @@ pub fn import_test_results(
             &store,
             &entries,
             HashSet::new(),
+            Vec::new(),
             &AtomicBool::new(false),
         );
         ensure!(errors.is_empty(), "{}", errors.join("\n"));

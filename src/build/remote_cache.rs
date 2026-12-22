@@ -168,6 +168,21 @@ pub(super) fn alias_path(ctx: &Ctx, index: usize) -> PathBuf {
         .join(format!("{}.json", ctx.remote_keys[index]))
 }
 
+pub(super) fn hash_read_set(ctx: &Ctx, index: usize, paths: &[PathBuf]) -> Result<HashedReadSet> {
+    let root = ctx.meta.packages[ctx.units[index].pkg].root();
+    let allowed = ctx
+        .package_read_inputs(ctx.units[index].pkg, PackageReadPhase::Compile)?
+        .paths
+        .into_iter()
+        .filter_map(|path| path.strip_prefix(&root).ok().map(Path::to_path_buf))
+        .collect::<HashSet<_>>();
+    anyhow::ensure!(
+        paths.iter().all(|path| allowed.contains(path)),
+        "invalid read-set path"
+    );
+    ctx.store.hash_file_set_cached(&root, paths)
+}
+
 fn validate(ctx: &Ctx, index: usize, record: &Record) -> Result<()> {
     validate_record_structure(record)?;
     anyhow::ensure!(
@@ -177,22 +192,11 @@ fn validate(ctx: &Ctx, index: usize, record: &Record) -> Result<()> {
     // The remote key already covers configuration and dependency identities.
     // Validate read sets before making them available to precise local lookups.
     if let Some(read_set) = record.spec.local_read_set() {
-        let root = ctx.meta.packages[ctx.units[index].pkg].root();
-        let allowed = ctx
-            .package_read_inputs(ctx.units[index].pkg, PackageReadPhase::Compile)?
-            .paths
-            .into_iter()
-            .filter_map(|path| path.strip_prefix(&root).ok().map(Path::to_path_buf))
-            .collect::<Vec<_>>();
         let paths = read_set
             .iter()
             .map(|(path, _)| PathBuf::from(path))
             .collect::<Vec<_>>();
-        anyhow::ensure!(
-            paths.iter().all(|path| allowed.contains(path)),
-            "invalid read-set path"
-        );
-        let current = ctx.store.hash_file_set_cached(&root, &paths)?;
+        let current = hash_read_set(ctx, index, &paths)?;
         anyhow::ensure!(&current == read_set, "read-set content mismatch");
     }
     anyhow::ensure!(
@@ -269,9 +273,20 @@ pub(super) fn decode_record(
     index: usize,
     bytes: &[u8],
     download: &mut crate::report::RemoteDownload,
+    expected_action: Option<&str>,
 ) -> Result<Record> {
     download.record_ns = Some(ctx.report.elapsed_ns());
-    let record: Record = serde_json::from_slice(bytes).context("decoding action record")?;
+    let mut record: Record = serde_json::from_slice(bytes).context("decoding action record")?;
+    if let Some(expected) = expected_action {
+        anyhow::ensure!(
+            record.remote_key == download.remote_key,
+            "index record key mismatch"
+        );
+        anyhow::ensure!(record.action_key == expected, "index action key mismatch");
+        // The precise identity was rebuilt from this checkout, including all
+        // producer keys. Remember the validated result under today's local alias.
+        record.remote_key.clone_from(&ctx.remote_keys[index]);
+    }
     validate(ctx, index, &record).context("validating action record")?;
     download.blob_count = record.blobs.len();
     download.blobs_start_ns = Some(ctx.report.elapsed_ns());
@@ -335,6 +350,8 @@ pub(super) struct PublishManifest {
     pub(super) namespace: String,
     pub(super) store_root: PathBuf,
     pub(super) entries: Vec<PublishEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read_sets: Option<read_sets::Snapshot>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -564,6 +581,7 @@ pub(super) fn publish_entries_in_dependency_order(
     store: &Store,
     entries: &[PublishEntry],
     initial_conflicts: HashSet<String>,
+    snapshots: Vec<read_sets::Snapshot>,
     cancel: &AtomicBool,
 ) -> (usize, Vec<String>) {
     if entries.is_empty() {
@@ -783,6 +801,18 @@ pub(super) fn publish_entries_in_dependency_order(
     });
 
     let guard = state.into_inner().unwrap();
+    if guard.uploaded_count > 0 && !snapshots.is_empty() {
+        let published = entries
+            .iter()
+            .map(|entry| entry.record.remote_key.as_str())
+            .filter(|key| !guard.conflicted.contains(*key))
+            .collect();
+        for snapshot in snapshots {
+            if let Err(error) = snapshot.publish(cache, &published, cancel) {
+                eprintln!("corgi warning: updating remote read-set index: {error:#}");
+            }
+        }
+    }
     (guard.uploaded_count, guard.errors)
 }
 
@@ -790,12 +820,14 @@ pub(super) fn write_publish_manifest(
     path: &Path,
     store: &Store,
     entries: Vec<PublishEntry>,
+    read_sets: Option<read_sets::Snapshot>,
 ) -> Result<()> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let manifest = PublishManifest {
         namespace: crate::remote::NAMESPACE.to_string(),
         store_root: store.root.clone(),
         entries,
+        read_sets,
     };
     let bytes = serde_json::to_vec_pretty(&manifest)?;
     let parent = path
@@ -1034,10 +1066,12 @@ pub(super) fn run_with_publisher(
             }
         }
 
+        let snapshot =
+            (!prepared_entries.is_empty()).then(|| read_sets::Snapshot::capture(ctx, results));
         if let Some(pending_path) = pending_uploads {
             let deferred_count = prepared_entries.len();
             let manifest_result =
-                write_publish_manifest(pending_path, &ctx.store, prepared_entries);
+                write_publish_manifest(pending_path, &ctx.store, prepared_entries, snapshot);
             if let Some(start) = publication_start {
                 finish_report_stage(recorder, "publish", start);
             }
@@ -1075,6 +1109,7 @@ pub(super) fn run_with_publisher(
                 &ctx.store,
                 &prepared_entries,
                 HashSet::new(),
+                snapshot.into_iter().collect(),
                 &publish_cancel,
             );
             count = published;
@@ -1114,6 +1149,7 @@ pub(super) fn publish_manifest_files(
     let mut seen_by_key: HashMap<String, usize> = HashMap::new();
     let mut initial_conflicts: HashSet<String> = HashSet::new();
     let mut entries: Vec<PublishEntry> = Vec::new();
+    let mut snapshots = Vec::new();
     for manifest_path in manifest_paths {
         let bytes = fs::read(manifest_path)
             .with_context(|| format!("reading pending uploads {}", manifest_path.display()))?;
@@ -1131,6 +1167,7 @@ pub(super) fn publish_manifest_files(
             manifest.store_root.display(),
             store.root.display()
         );
+        snapshots.extend(manifest.read_sets);
         for entry in manifest.entries {
             validate_record_structure(&entry.record).with_context(|| {
                 format!(
@@ -1166,8 +1203,14 @@ pub(super) fn publish_manifest_files(
     let cache = crate::remote::Cache::new(config)?;
     cache.validate_write_config()?;
     let cancel = AtomicBool::new(false);
-    let (count, errors) =
-        publish_entries_in_dependency_order(&cache, store, &entries, initial_conflicts, &cancel);
+    let (count, errors) = publish_entries_in_dependency_order(
+        &cache,
+        store,
+        &entries,
+        initial_conflicts,
+        snapshots,
+        &cancel,
+    );
     if !errors.is_empty() {
         anyhow::bail!("{}", errors.join("\n"));
     }

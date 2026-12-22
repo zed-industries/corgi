@@ -67,6 +67,7 @@ mod cargo_messages;
 mod compiler_race;
 mod deferred;
 mod downloads;
+mod read_sets;
 mod remote_cache;
 pub use deferred::{import_test_results, TestExport};
 
@@ -7431,7 +7432,7 @@ fn build_inner(
     if let Some(pending_path) = pending_uploads.as_deref() {
         // Initialize an empty manifest up front so early failures cannot leave
         // a stale manifest from a previous run behind.
-        remote_cache::write_publish_manifest(pending_path, &ctx.store, Vec::new())?;
+        remote_cache::write_publish_manifest(pending_path, &ctx.store, Vec::new(), None)?;
     }
     let export_only = no_cache_binaries.then(|| ctx.store.tmp_path("export"));
     let _exports = compiler_race::Staging(export_only.iter().cloned().collect());
@@ -10440,8 +10441,13 @@ fn schedule(
             Ok(true) => {
                 status!(
                     "Downloaded",
-                    "{}{}",
+                    "{}{}{}",
                     describe(ctx, index),
+                    if download.remote_key != ctx.remote_keys[index] {
+                        " via read-set index"
+                    } else {
+                        ""
+                    },
                     if download.superseded_local_ns.is_some() {
                         " — replaced local compilation"
                     } else {

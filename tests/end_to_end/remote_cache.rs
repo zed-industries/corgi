@@ -869,6 +869,80 @@ fn build_std_publishes_and_reuses_core_remote_cache_results() {
 }
 
 #[test]
+fn remote_read_sets_reuse_only_unchanged_transitive_inputs() {
+    let fixture = Fixture::new("remote-read-sets");
+    fixture.write("dependency/src/tests.rs", "// before\n");
+    let pending = fixture.directory.path.join("pending.json");
+    fixture.run(&["build", "--pending-uploads", pending.to_str().unwrap()]);
+    fixture.run(&["cache", "upload", pending.to_str().unwrap()]);
+    fixture.write("dependency/src/tests.rs", "// after\n");
+    fixture.clear_results();
+    fixture.remote.objects.lock().unwrap().requests.clear();
+
+    // A valid prior root can still cut off the entire dependency closure.
+    fs::remove_file(fixture.release_path()).unwrap();
+    fixture.run(&["build"]);
+    fixture.release_compiler();
+    let report = fixture.report();
+    let root = report_unit(&report, &fixture.directory.package_name, "compile");
+    assert_eq!(root["cache"]["probe"], "remote");
+    fixture.assert_binary_output("42\n");
+    {
+        let objects = fixture.remote.objects.lock().unwrap();
+        assert_eq!(
+            objects
+                .requests
+                .iter()
+                .filter(|(method, path)| method == "GET" && path.contains("/read-sets/"))
+                .count(),
+            1
+        );
+    }
+
+    fixture.clear_results();
+    fixture.write("dependency/src/lib.rs", "pub fn value() -> u32 { 43 }\n");
+    fixture.run(&["build"]);
+    fixture.assert_binary_output("43\n");
+}
+
+#[test]
+fn partial_upload_keeps_the_published_location_of_a_cached_dependency() {
+    let fixture = Fixture::new("remote-partial-read-sets");
+    fixture.write(
+        "dependency/Cargo.toml",
+        "[package]\nname = \"dependency\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [dependencies]\ncompiler_gate = { path = \"../compiler-gate\" }\n",
+    );
+    fixture.write(
+        "dependency/src/lib.rs",
+        &format!(
+            "compiler_gate::wait!({:?});\npub fn value() -> u32 {{ 42 }}\n",
+            fixture.release_path()
+        ),
+    );
+    fixture.write("dependency/src/tests.rs", "// before\n");
+    fixture.run(&["build", "--upload"]);
+    fixture.write("dependency/src/tests.rs", "// after\n");
+    fixture.write(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", dependency::value() + 1); }\n",
+    );
+    fixture.run(&["build", "--upload"]);
+
+    // Require the library itself, not a hit on its consumer. Its new
+    // conservative key was never published by the warm second build.
+    fixture.clear_results();
+    fs::remove_file(fixture.release_path()).unwrap();
+    fixture.run(&["build", "--no-cache-binaries"]);
+    let report = fixture.report();
+    assert_eq!(
+        report_unit(&report, "dependency", "compile")["cache"]["probe"],
+        "remote"
+    );
+    fixture.assert_binary_output("43\n");
+}
+
+#[test]
 fn remote_build_cache_lifecycle() {
     let mixed = Fixture::new("remote-incremental");
     let manifest = fs::read_to_string(mixed.workspace.join("Cargo.toml")).unwrap();

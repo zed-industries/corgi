@@ -3,11 +3,11 @@
 //! Only the coordinator owns queue and completion state. Workers perform one
 //! transfer at a time; matching records insert their blobs at the same priority.
 
-use super::{remote_cache, Ctx, Kind};
+use super::{read_sets, remote_cache, Ctx, Kind};
 use crate::report::{RemoteDownload, RemoteDownloadKind, RemoteDownloadOutcome};
 use anyhow::Result;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc,
@@ -21,8 +21,16 @@ struct Job {
 }
 
 enum JobKind {
-    Record { key: String },
+    Record {
+        key: String,
+        expected_action: Option<String>,
+    },
     Blob(String),
+}
+
+enum Completion {
+    Transfer(usize, Job, u64, Result<Option<Vec<u8>>>),
+    Index(HashMap<usize, read_sets::Candidate>),
 }
 
 struct Pending {
@@ -47,22 +55,43 @@ pub(super) fn run(
         .remote
         .as_ref()
         .expect("queued remote reads require a cache");
+    let local_compiles = requests
+        .iter()
+        .copied()
+        .filter(|&i| ctx.action_plans[i].template.local_read_set().is_some())
+        .collect::<Vec<_>>();
     let mut queue: VecDeque<_> = requests
         .into_iter()
         .enumerate()
-        .map(|(priority, index)| {
-            let key = ctx.remote_keys[index].clone();
-            Job {
-                priority: priority + 1,
-                index,
-                kind: JobKind::Record { key },
-            }
+        .map(|(priority, index)| Job {
+            priority: priority + 1,
+            index,
+            kind: JobKind::Record {
+                key: ctx.remote_keys[index].clone(),
+                expected_action: None,
+            },
         })
         .collect();
     let mut urgent_units = vec![false; ctx.units.len()];
     let mut pending: Vec<Option<Pending>> = (0..ctx.units.len()).map(|_| None).collect();
     std::thread::scope(|scope| {
         let (finished, completions) = mpsc::channel();
+        let mut candidates: HashMap<usize, read_sets::Candidate> = HashMap::new();
+        let mut misses: Vec<(usize, usize)> = Vec::new();
+        let mut indexing = !local_compiles.is_empty();
+        if indexing {
+            let finished = finished.clone();
+            scope.spawn(move || {
+                let candidates = read_sets::candidates(ctx, &local_compiles, cancel)
+                    .unwrap_or_else(|error| {
+                        if ctx.verbose && !crate::remote::is_cancelled(&error) {
+                            eprintln!("corgi warning: reading remote read-set index: {error:#}");
+                        }
+                        HashMap::new()
+                    });
+                let _ = finished.send(Completion::Index(candidates));
+            });
+        }
         let mut workers = Vec::new();
         let worker_count = crate::remote::get_concurrency().min(queue.len());
         for worker in 0..worker_count {
@@ -72,14 +101,17 @@ pub(super) fn run(
             scope.spawn(move || {
                 while let Ok((job, started)) = jobs.recv() {
                     let result = match &job.kind {
-                        JobKind::Record { key } => {
+                        JobKind::Record { key, .. } => {
                             cache.fetch_record(key, &cancel_units[job.index])
                         }
                         JobKind::Blob(hash) => cache
                             .fetch_blob(&ctx.store, hash, &cancel_units[job.index])
                             .map(|()| None),
                     };
-                    if finished.send((worker, job, started, result)).is_err() {
+                    if finished
+                        .send(Completion::Transfer(worker, job, started, result))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -91,6 +123,28 @@ pub(super) fn run(
                 if !urgent_units[index] {
                     urgent_units[index] = true;
                     promote_urgent(&mut queue, index);
+                }
+            }
+            // Either the index or the 404 may arrive first. Retry at most
+            // once, without holding a worker or delaying ordinary hits.
+            if !indexing {
+                for (index, priority) in misses.drain(..) {
+                    let Some(candidate) = candidates.remove(&index) else {
+                        continue;
+                    };
+                    let priority = if urgent_units[index] { 0 } else { priority };
+                    let position = queue.partition_point(|job| job.priority <= priority);
+                    queue.insert(
+                        position,
+                        Job {
+                            priority,
+                            index,
+                            kind: JobKind::Record {
+                                key: candidate.remote_key,
+                                expected_action: Some(candidate.action_key),
+                            },
+                        },
+                    );
                 }
             }
             while !idle.is_empty() && !queue.is_empty() && !cancel.load(Relaxed) {
@@ -114,14 +168,32 @@ pub(super) fn run(
                     .send((job, ctx.report.elapsed_ns()))
                     .expect("GET worker stopped");
             }
-            if idle.len() == workers.len() {
+            if !indexing && idle.len() == workers.len() {
                 break;
             }
-            let (worker, job, started, result) = completions.recv().expect("GET workers stopped");
-            idle.push(worker);
+            let (job, started, result) = match completions.recv().expect("GET workers stopped") {
+                Completion::Index(found) => {
+                    indexing = false;
+                    candidates = found;
+                    continue;
+                }
+                Completion::Transfer(worker, job, started, result) => {
+                    idle.push(worker);
+                    (job, started, result)
+                }
+            };
             let index = job.index;
             match job.kind {
-                JobKind::Record { key } => {
+                JobKind::Record {
+                    key,
+                    expected_action,
+                } => {
+                    if expected_action.is_none()
+                        && matches!(result, Ok(None))
+                        && ctx.action_plans[index].template.local_read_set().is_some()
+                    {
+                        misses.push((index, job.priority));
+                    }
                     let mut download = RemoteDownload {
                         unit: ctx.report_unit_keys[index].clone(),
                         kind: if matches!(ctx.units[index].kind, Kind::TestRun) {
@@ -151,14 +223,19 @@ pub(super) fn run(
                             continue;
                         }
                     };
-                    let record =
-                        match remote_cache::decode_record(ctx, index, &bytes, &mut download) {
-                            Ok(record) => record,
-                            Err(error) => {
-                                completed(index, Err(error), download);
-                                continue;
-                            }
-                        };
+                    let record = match remote_cache::decode_record(
+                        ctx,
+                        index,
+                        &bytes,
+                        &mut download,
+                        expected_action.as_deref(),
+                    ) {
+                        Ok(record) => record,
+                        Err(error) => {
+                            completed(index, Err(error), download);
+                            continue;
+                        }
+                    };
                     let blob_priority = if urgent_units[index] { 0 } else { job.priority };
                     let position = queue
                         .iter()
@@ -283,17 +360,26 @@ mod tests {
             Job {
                 priority: 1,
                 index: 1,
-                kind: JobKind::Record { key: "k1".into() },
+                kind: JobKind::Record {
+                    key: "k1".into(),
+                    expected_action: None,
+                },
             },
             Job {
                 priority: 2,
                 index: 2,
-                kind: JobKind::Record { key: "k2".into() },
+                kind: JobKind::Record {
+                    key: "k2".into(),
+                    expected_action: None,
+                },
             },
             Job {
                 priority: 3,
                 index: 3,
-                kind: JobKind::Record { key: "k3".into() },
+                kind: JobKind::Record {
+                    key: "k3".into(),
+                    expected_action: None,
+                },
             },
         ]);
 
