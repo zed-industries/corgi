@@ -3,14 +3,17 @@ set -euo pipefail
 
 temp_root="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/corgi-linux-smoke.XXXXXX")"
 trap 'rm -rf "$temp_root"' EXIT
-export CORGI_STORE="$temp_root/store"
 unset CORGI_RUST_TOOLCHAIN CORGI_CC CORGI_NATIVE_RUNTIME_ROOTS
 
+# Reuse bootstrap dependencies, but make the checkout compile its own binary.
 self_target="$temp_root/self-target"
-./target/debug/corgi build -p corgi-build --bin corgi --target-dir "$self_target"
+CORGI_STORE="${CORGI_STORE:-$temp_root/self-store}" ./target/debug/corgi build \
+  --locked -p corgi-build --bin corgi --no-cache-binaries --target-dir "$self_target"
 self_bin="$self_target/debug/corgi"
 test "$("$self_bin" --version)" = "$(./target/debug/corgi --version)"
 
+# Sandbox probes and SDK checks must still start with an empty fixture store.
+export CORGI_STORE="$temp_root/store"
 fixture="$temp_root/native-fixture"
 mkdir -p "$fixture/src"
 cp rust-toolchain.toml "$fixture/"

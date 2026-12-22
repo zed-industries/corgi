@@ -32,8 +32,14 @@ jobs:
         include:
           - runner: macos-15
             store: /Volumes/cache/corgi
+            toolchain: managed
           - runner: ubuntu-24.04
             store: /cache/corgi
+            toolchain: managed
+          # Supplied Rust and Clang have different action keys from managed Rust and Zig.
+          - runner: ubuntu-24.04
+            store: /cache/corgi
+            toolchain: nix
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
@@ -64,9 +70,18 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
         run: cargo build --locked --bin corgi
-      - name: Stage build artifacts without caching test passes
+      - name: Stage managed build artifacts without caching test passes
+        if: matrix.toolchain == 'managed'
         run: |
           ./target/debug/corgi test --locked --no-run --target-dir "$RUNNER_TEMP/out" \
+            --pending-uploads "$RUNNER_TEMP/build.json"
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        if: matrix.toolchain == 'nix'
+      - name: Stage the Linux integration harness in its Nix shell
+        if: matrix.toolchain == 'nix'
+        run: |
+          nix develop .#integration --command ./target/debug/corgi test --locked \
+            --test end_to_end --no-run --target-dir "$RUNNER_TEMP/out" \
             --pending-uploads "$RUNNER_TEMP/build.json"
       - name: Publish build cache
         env:
