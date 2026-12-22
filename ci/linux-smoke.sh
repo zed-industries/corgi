@@ -320,11 +320,35 @@ fn main() {
 EOF
 
 cargo generate-lockfile --offline --manifest-path "$windows_fixture/Cargo.toml"
+windows_dll="$temp_root/windows-dll"
+mkdir -p "$windows_dll/src"
+cp rust-toolchain.toml "$windows_dll/"
+cat > "$windows_dll/Cargo.toml" <<'EOF'
+[package]
+name = "windows-dll"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+debug = "line-tables-only"
+EOF
+cat > "$windows_dll/src/lib.rs" <<'EOF'
+#[no_mangle]
+pub extern "system" fn answer() -> u32 { 42 }
+EOF
+cargo generate-lockfile --offline --manifest-path "$windows_dll/Cargo.toml"
 wait "$sdk_pid"
 cp -a "$seed"/tools/windows-sdk-* "$CORGI_STORE/tools/"
 for win_target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
   for profile_flag in "" "--release"; do
     (cd "$windows_fixture" && "$self_bin" build \
+      --target "$win_target" \
+      ${profile_flag:+$profile_flag} \
+      --target-dir "$temp_root/windows-target")
+    (cd "$windows_dll" && "$self_bin" build --lib \
       --target "$win_target" \
       ${profile_flag:+$profile_flag} \
       --target-dir "$temp_root/windows-target")
@@ -353,24 +377,28 @@ expected = {
     "x86_64-pc-windows-msvc": 0x8664,
     "aarch64-pc-windows-msvc": 0xAA64,
 }
-for target, machine in expected.items():
-    for profile in ("debug", "release"):
-        exe = root / target / profile / "windows-fixture.exe"
-        data = exe.read_bytes()
-        assert data[:2] == b"MZ", f"{exe}: missing MZ header"
-        pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
-        assert data[pe_offset:pe_offset + 4] == b"PE\0\0", f"{exe}: missing PE signature"
-        actual_machine = struct.unpack_from("<H", data, pe_offset + 4)[0]
-        assert actual_machine == machine, f"{exe}: expected machine {machine:#x}, got {actual_machine:#x}"
+def check_image(exe, machine):
+    data = exe.read_bytes()
+    assert data[:2] == b"MZ", f"{exe}: missing MZ header"
+    pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+    assert data[pe_offset:pe_offset + 4] == b"PE\0\0", f"{exe}: missing PE signature"
+    actual_machine = struct.unpack_from("<H", data, pe_offset + 4)[0]
+    assert actual_machine == machine, f"{exe}: expected machine {machine:#x}, got {actual_machine:#x}"
+    if exe.suffix == ".exe":
         stack = struct.unpack_from("<Q", data, pe_offset + 24 + 72)[0]
         assert stack == 8388608, f"{exe}: binary-specific /STACK ignored: {stack}"
-        pdb = exe.with_name("windows_fixture.pdb")
-        assert pdb.is_file(), f"missing PDB at {pdb}"
-        assert pdb.read_bytes().startswith(b"Microsoft C/C++ MSF 7.00"), f"{pdb}: invalid MSF PDB header"
-        # The CodeView record stores a GUID and age before the NUL-terminated PDB name.
-        codeview = data.index(b"RSDS")
-        name = data[codeview + 24:].split(b"\0", 1)[0]
-        assert name == pdb.name.encode(), f"{exe}: expected {pdb.name}, got {name!r}"
+    pdb = exe.with_name(exe.stem.replace("-", "_") + ".pdb")
+    assert pdb.is_file(), f"missing PDB at {pdb}"
+    assert pdb.read_bytes().startswith(b"Microsoft C/C++ MSF 7.00"), f"{pdb}: invalid MSF PDB header"
+    # The CodeView record stores a GUID and age before the NUL-terminated PDB name.
+    codeview = data.index(b"RSDS")
+    name = data[codeview + 24:].split(b"\0", 1)[0]
+    assert name == pdb.name.encode(), f"{exe}: expected {pdb.name}, got {name!r}"
+
+for target, machine in expected.items():
+    for profile in ("debug", "release"):
+        check_image(root / target / profile / "windows-fixture.exe", machine)
+        check_image(root / target / profile / "windows_dll.dll", machine)
 EOF
 
 # A declared [libraries] sysroot: the build script finds zlib through Corgi's

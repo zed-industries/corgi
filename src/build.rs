@@ -2239,7 +2239,9 @@ fn compute_action_plans(ctx: &Ctx, export_only: Option<&Path>) -> Result<Vec<Act
             };
             if crate::windows::is_supported_target(&platform)
                 && is_linking(ctx, index)
-                && crate_type == "bin"
+                && crate_type
+                    .split(',')
+                    .any(|kind| matches!(kind, "bin" | "cdylib" | "dylib"))
             {
                 // rustc stages a hashed PDB, but debuggers look beside the exported
                 // executable. Record the exported basename in the PE and action key.
@@ -7553,6 +7555,7 @@ fn build_inner(
                         for o in &r.res.outputs {
                             if o.name.ends_with(".wasm")
                                 || o.name.ends_with(".dylib")
+                                || o.name.ends_with(".dll")
                                 || o.name.ends_with(".so")
                             {
                                 let dest = ctx.export_binary(i, o, &r.res)?;
@@ -8607,7 +8610,7 @@ impl Ctx {
             )
         };
         export(output, &destination, true, &objects)?;
-        if output.name.ends_with(".exe") {
+        if output.name.ends_with(".exe") || output.name.ends_with(".dll") {
             if let Some(pdb) = res.outputs.iter().find(|o| o.name.ends_with(".pdb")) {
                 let pdb_name = format!("{}.pdb", spec.crate_name);
                 let pdb_destination = destination.with_file_name(pdb_name);
