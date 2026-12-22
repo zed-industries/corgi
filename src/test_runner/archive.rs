@@ -34,6 +34,8 @@ pub struct ArchivedHarness {
     pub action: String,
     pub unit: String,
     pub selection: Selection,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub estimated_us: BTreeMap<String, u64>,
     pub name: String,
     pub cwd: PathBuf,
     pub executable: String,
@@ -55,6 +57,44 @@ impl Selection {
             Self::Except(names) => !names.contains(name),
         }
     }
+
+    fn ordered_tests(
+        &self,
+        discovered: BTreeSet<String>,
+        estimated_us: &BTreeMap<String, u64>,
+    ) -> Vec<String> {
+        let mut tests: Vec<_> = discovered
+            .into_iter()
+            .filter(|name| self.includes(name))
+            .collect();
+        // Start long cases while other workers can still pick up short ones.
+        // Stable sorting preserves discovery order for ties and new tests.
+        if !estimated_us.is_empty() {
+            tests.sort_by_cached_key(|name| std::cmp::Reverse(estimated_us.get(name).copied()));
+        }
+        tests
+    }
+}
+
+#[test]
+fn longest_first_only_reorders_discovered_tests_in_this_shard() {
+    let discovered = BTreeSet::from(["a", "b", "c", "other", "slow"].map(String::from));
+    let selection = Selection::Except(BTreeSet::from(["other".to_owned()]));
+    let history = BTreeMap::from([
+        ("removed".into(), 200),
+        ("other".into(), 100),
+        ("slow".into(), 80),
+        ("b".into(), 10),
+        ("c".into(), 10),
+    ]);
+    assert_eq!(
+        selection.ordered_tests(discovered.clone(), &history),
+        ["slow", "b", "c", "a"]
+    );
+    assert_eq!(
+        selection.ordered_tests(discovered, &BTreeMap::new()),
+        ["a", "b", "c", "slow"]
+    );
 }
 
 pub fn test_list_digest(names: &BTreeSet<String>) -> Result<String> {
@@ -222,7 +262,7 @@ pub fn run_archive(workspace: &Path, archive: &Path, results: &Path) -> Result<(
             cwd,
             binary_environment,
         };
-        let mut tests = execution.discover(&harness)?;
+        let tests = execution.discover(&harness)?;
         let mut result = HarnessResult {
             action: test.action,
             unit: test.unit,
@@ -232,8 +272,8 @@ pub fn run_archive(workspace: &Path, archive: &Path, results: &Path) -> Result<(
             failed: Vec::new(),
             killed: Vec::new(),
         };
-        tests.retain(|name| test.selection.includes(name));
-        for outcome in execution.run_selected(&harness, || Ok(()), tests)? {
+        let tests = test.selection.ordered_tests(tests, &test.estimated_us);
+        for outcome in execution.run_selected(&harness, || Ok(()), tests.into_iter())? {
             result
                 .case_us
                 .insert(outcome.name.clone(), outcome.elapsed.as_micros() as u64);

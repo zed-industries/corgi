@@ -169,7 +169,7 @@ impl Execution<'_> {
         let start = Instant::now();
         let tests = self.discover(harness)?;
         *discovery_ns = start.elapsed().as_nanos() as u64;
-        self.run_selected(harness, acquire, tests)
+        self.run_selected(harness, acquire, tests.into_iter())
     }
 
     fn discover(&self, harness: &TestHarness) -> Result<BTreeSet<String>> {
@@ -188,13 +188,13 @@ impl Execution<'_> {
         &self,
         harness: &TestHarness,
         acquire: impl Fn() -> Result<T> + Sync,
-        tests: BTreeSet<String>,
+        tests: impl ExactSizeIterator<Item = String> + Send,
     ) -> Result<Vec<TestOutcome>> {
         let count = tests.len();
         if count > 0 {
             eprintln!("{:>12} {count} tests in {}", "Running", harness.name);
         }
-        let queue = Mutex::new(tests.into_iter());
+        let queue = Mutex::new(tests);
         let outcomes = Mutex::new(Vec::with_capacity(count));
         std::thread::scope(|scope| {
             for _ in 0..self.jobs.min(count) {

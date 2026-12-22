@@ -155,9 +155,18 @@ impl TestExport {
                         ensure!(previous == binary.hash, "conflicting files at {path}");
                     }
                 }
+                let unit_key = &ctx.report_unit_keys[index];
+                let estimated_us = history
+                    .get(unit_key)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(name, _)| selection.includes(name))
+                    .map(|(name, &time)| (name.clone(), time))
+                    .collect();
                 shard.harnesses.push(ArchivedHarness {
                     action: result.action.key.clone(),
-                    unit: ctx.report_unit_keys[index].clone(),
+                    unit: unit_key.clone(),
+                    estimated_us,
                     selection,
                     name: format!("{}::{}", package.name, unit.target.name),
                     cwd: package.root().strip_prefix(&ctx.workspace_root)?.to_owned(),
