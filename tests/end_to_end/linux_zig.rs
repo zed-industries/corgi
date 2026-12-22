@@ -116,10 +116,15 @@ fn main() {
     let zig_cache = store
         .join("tools")
         .join(format!("zig-cache-{}", corgi_zig_version()));
+    let cached = |archive: &str| {
+        fs::read_dir(zig_cache.join("o"))
+            .unwrap()
+            .any(|entry| entry.unwrap().path().join(archive).is_file())
+    };
+    assert!(cached("libcompiler_rt.a"));
     assert!(
-        zig_cache.is_dir() && fs::read_dir(&zig_cache).unwrap().next().is_some(),
-        "expected persistent Zig global cache to be populated at {}",
-        zig_cache.display()
+        !cached("libubsan_rt.a"),
+        "unsanitized links should not build Zig's UBSan runtime"
     );
 }
 

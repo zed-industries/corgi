@@ -10,7 +10,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 pub const VERSION: &str = "0.16.0";
-pub const DRIVER_VERSION: &str = "cargo-zigbuild-0.23.0+corgi.10";
+pub const DRIVER_VERSION: &str = "cargo-zigbuild-0.23.0+corgi.11";
 
 /// Wrapper-directory file naming the pinned C++ runtime's sysroot.
 pub const CXX_RUNTIME_FILE: &str = "cxx-runtime";
@@ -287,7 +287,9 @@ pub fn run_linker_invocation(arguments: &[std::ffi::OsString]) -> Result<()> {
                 std::env::var("CARGO_MANIFEST_DIR").context("CARGO_MANIFEST_DIR is not set")?;
             args.extend([
                 "-g".to_string(),
-                "-fno-sanitize=all".to_string(),
+                // Zig forwards `all` to Clang without disabling its own UBSan
+                // runtime build. Use Zig's spelling before any caller overrides.
+                "-fno-sanitize=undefined".to_string(),
                 format!("-fdebug-prefix-map={manifest_directory}=."),
                 "-fdebug-compilation-dir=.".to_string(),
                 "-target".to_string(),
