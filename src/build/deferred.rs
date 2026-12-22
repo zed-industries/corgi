@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::AtomicBool, OnceLock};
+use std::sync::{atomic::AtomicBool, Mutex, OnceLock};
 
 mod schedule;
 
@@ -100,6 +100,7 @@ impl TestExport {
         let mut export_id = String::new();
         ctx.report
             .update(|report| export_id.clone_from(&report.run.id));
+        let mut archives = Vec::with_capacity(count);
         for (number, indices) in shards.into_iter().enumerate() {
             let filename = format!("{}.tar.zst", number + 1);
             let mut shard = Shard {
@@ -182,28 +183,60 @@ impl TestExport {
                 ));
             }
             let bytes = serde_json::to_vec(&shard)?;
-            let file = File::create(staging.path().join(&filename))?;
-            let mut archive = tar::Builder::new(zstd::Encoder::new(file, 1)?);
-            let mut header = tar::Header::new_gnu();
-            header.set_mode(0o644);
-            header.set_size(bytes.len() as u64);
-            archive.append_data(&mut header, "manifest.json", bytes.as_slice())?;
-            for (path, hash) in shard.files {
-                let source = sources
-                    .get(hash.as_str())
-                    .context("missing archive source")?;
-                archive.append_path_with_name(source, path)?;
-            }
-            archive.into_inner()?.finish()?;
-            super::status!("Archived", "{} harnesses in {filename}", records.len());
             plan.shards
                 .insert(crate::store::sha256_hex(&bytes), records);
+            archives.push((filename, bytes, shard.files, shard.harnesses.len()));
         }
+        let pending = Mutex::new(archives.into_iter());
+        std::thread::scope(|scope| -> Result<()> {
+            let mut workers = Vec::new();
+            for _ in 0..ctx.jobs.min(count) {
+                workers.push(scope.spawn(|| -> Result<()> {
+                    loop {
+                        let Some((filename, bytes, files, harnesses)) =
+                            pending.lock().unwrap().next()
+                        else {
+                            return Ok(());
+                        };
+                        let path = staging.path().join(&filename);
+                        write_archive(&path, &bytes, files, &sources)
+                            .with_context(|| format!("writing {filename}"))?;
+                        super::status!("Archived", "{harnesses} harnesses in {filename}");
+                    }
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap()?;
+            }
+            Ok(())
+        })?;
         fs::write(staging.path().join("plan.json"), serde_json::to_vec(&plan)?)?;
         fs::rename(staging.path(), directory)?;
         super::status!("Exported", "{count} shards, {hits} cached harnesses");
         Ok(())
     }
+}
+
+fn write_archive(
+    path: &Path,
+    manifest: &[u8],
+    files: BTreeMap<String, String>,
+    sources: &BTreeMap<&str, PathBuf>,
+) -> Result<()> {
+    let file = File::create(path)?;
+    let mut archive = tar::Builder::new(zstd::Encoder::new(file, 1)?);
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(manifest.len() as u64);
+    archive.append_data(&mut header, "manifest.json", manifest)?;
+    for (path, hash) in files {
+        let source = sources
+            .get(hash.as_str())
+            .context("missing archive source")?;
+        archive.append_path_with_name(source, path)?;
+    }
+    archive.into_inner()?.finish()?;
+    Ok(())
 }
 
 pub fn import_test_results(
