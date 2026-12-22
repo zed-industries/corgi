@@ -4812,6 +4812,129 @@ fn cached_tests_report_the_test_count_and_no_cache_runs_them_again() {
 }
 
 #[test]
+fn run_waiting_for_a_compile_reuses_its_result() {
+    let directory = TestDirectory::new("waiting-for-compile");
+    // The process ID in this name keeps the package cold in a reused store.
+    let package = directory.path.file_name().unwrap().to_str().unwrap();
+    let store = shared_store(&directory);
+    let workspace = directory.path.join("workspace");
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        format!("[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+    )
+    .unwrap();
+    let source = workspace.join("src/lib.rs");
+    fs::write(&source, "#[test]\nfn alpha() {}\n\n#[test]\nfn beta() {}\n").unwrap();
+    let warm = invoke_corgi_with_store(&workspace, "test", ["--verbose", "alpha"], &store);
+    assert_success(&warm, "warming the incremental state");
+    let warm = String::from_utf8(warm.stderr).unwrap();
+    let (_, incremental) = warm.split_once("-Cincremental=").unwrap();
+    let (incremental_dir, _) = incremental.split_once('"').unwrap();
+
+    // Hold the harness's lock until both runs have missed the cache and need it.
+    let lock_path = Path::new(incremental_dir).with_extension("lock");
+    let lock = fs::File::open(lock_path).unwrap();
+    lock.lock().unwrap();
+    fs::write(
+        &source,
+        "#[test]\nfn alpha() {}\n\n#[test]\nfn beta() {}\n\npub fn edited() {}\n",
+    )
+    .unwrap();
+    let mut runs = ["alpha", "beta"].map(|filter| {
+        let log = directory.path.join(format!("{filter}.log"));
+        let child = corgi_store_command(&workspace, "test", [filter], &store)
+            .env("CORGI_LOG_METRICS", "1")
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        (child, log)
+    });
+    for (child, log) in &mut runs {
+        while !fs::read_to_string(&log).unwrap().contains("Building ") {
+            assert!(child.try_wait().unwrap().is_none(), "corgi never built");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    lock.unlock().unwrap();
+
+    let mut executed = runs.map(|(mut child, log)| {
+        let status = child.wait().unwrap();
+        let log = fs::read_to_string(log).unwrap();
+        assert!(status.success(), "{log}");
+        let metrics = log
+            .lines()
+            .find_map(|line| line.strip_prefix("corgi-metrics-v1 "))
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(metrics).unwrap()["actions"]["executed"]
+            .as_u64()
+            .unwrap()
+    });
+    executed.sort();
+    // One run compiles the harness and runs its test; the other only runs its test.
+    assert_eq!(executed, [1, 2]);
+}
+
+#[test]
+fn execution_lock_is_held_until_the_result_is_published() {
+    let directory = TestDirectory::new("locked-publication");
+    // The process ID in this name keeps the package cold in a reused store.
+    let package = directory.path.file_name().unwrap().to_str().unwrap();
+    let store = shared_store(&directory);
+    let workspace = directory.path.join("workspace");
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        format!("[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("build.rs"),
+        "fn main() { std::thread::sleep(std::time::Duration::from_secs(1)); }\n",
+    )
+    .unwrap();
+    let source = workspace.join("src/lib.rs");
+    fs::write(&source, "").unwrap();
+    assert_success(
+        &invoke_corgi_with_store(&workspace, "build", [], &store),
+        "initial build",
+    );
+
+    let report = report_for_workspace(&store, &workspace);
+    let key = report_unit(&report, package, "run_build_script")["key"]["hash"]
+        .as_str()
+        .unwrap();
+    let record = store
+        .join("cache")
+        .join(&key[..2])
+        .join(format!("{key}.json"));
+    fs::remove_file(&record).unwrap();
+    fs::write(&source, "pub fn edited() {}\n").unwrap();
+
+    let lock = fs::File::open(store.join("outdirs").join(format!("{key}.lock"))).unwrap();
+    let mut build = corgi_store_command(&workspace, "build", [], &store)
+        .spawn()
+        .unwrap();
+    while lock.try_lock().is_ok() {
+        lock.unlock().unwrap();
+        assert!(
+            build.try_wait().unwrap().is_none(),
+            "build script never ran"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    lock.lock().unwrap();
+    let published = record.is_file();
+    lock.unlock().unwrap();
+    assert!(build.wait().unwrap().success());
+    assert!(
+        published,
+        "the lock was released before the action record existed"
+    );
+}
+
+#[test]
 fn generated_non_rust_files_do_not_invalidate_local_packages() {
     let directory = TestDirectory::new("generated-output");
     fs::create_dir_all(directory.path.join("src")).unwrap();
