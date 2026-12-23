@@ -338,7 +338,7 @@ impl Cache {
         timeouts: RequestTimeouts,
     ) -> Result<Option<Vec<u8>>> {
         let tmp = Temporary::new(&std::env::temp_dir())?;
-        let status = self.request(
+        let status = Self::request(
             "GET",
             url,
             &tmp.0,
@@ -389,7 +389,7 @@ impl Cache {
         let input = Temporary::new(&std::env::temp_dir())?;
         fs::write(&input.0, bytes)?;
         let output = Temporary::new(&std::env::temp_dir())?;
-        let status = self.request(
+        let status = Self::request(
             "PUT",
             &url,
             &output.0,
@@ -423,7 +423,7 @@ impl Cache {
         check_cancelled(cancel)?;
         let tmp_dir = store.root.join("tmp");
         let compressed = Temporary::new(&tmp_dir)?;
-        let status = self.request(
+        let status = Self::request(
             "GET",
             &self.read_url(&format!("blobs/{hash}")),
             &compressed.0,
@@ -495,7 +495,7 @@ impl Cache {
         for attempt in 0..3 {
             check_cancelled(cancel)?;
             let output = Temporary::new(&std::env::temp_dir())?;
-            let result = self.request(
+            let result = Self::request(
                 "GET",
                 &action,
                 &output.0,
@@ -569,7 +569,7 @@ impl Cache {
         // the winner's references. Bound contention rather than waiting forever.
         for _ in 0..3 {
             check_cancelled(cancel)?;
-            let status = self.request(
+            let status = Self::request(
                 "GET",
                 &action,
                 &output.0,
@@ -591,7 +591,7 @@ impl Cache {
             self.repair_blobs(&record_hashes(record)?, blobs, &output.0, config, cancel)?;
             let input = Temporary::new(&std::env::temp_dir())?;
             fs::write(&input.0, record)?;
-            let status = self.request(
+            let status = Self::request(
                 "PUT",
                 &action,
                 &output.0,
@@ -629,7 +629,7 @@ impl Cache {
                 continue;
             };
             let url = config.object_url(&format!("blobs/{hash}"));
-            let status = self.request(
+            let status = Self::request(
                 "HEAD",
                 &url,
                 output,
@@ -675,7 +675,7 @@ impl Cache {
         let digest = compress_blob_zstd_and_hash(input, &compressed.0, MAX_BLOB, cancel)
             .context("compressing remote blob with zstd")?;
         ensure!(digest == expected_hash, "local blob hash mismatch");
-        let status = self.request(
+        let status = Self::request(
             "PUT",
             url,
             output,
@@ -702,7 +702,6 @@ impl Cache {
 
     #[allow(clippy::too_many_arguments)]
     fn request(
-        &self,
         method: &str,
         url: &str,
         output: &Path,
@@ -714,7 +713,7 @@ impl Cache {
         timeouts: RequestTimeouts,
     ) -> Result<u16> {
         if std::env::var_os("CORGI_CURL").is_some() {
-            return self.request_via_command(
+            return Self::request_via_command(
                 method,
                 url,
                 output,
@@ -726,7 +725,7 @@ impl Cache {
                 timeouts,
             );
         }
-        self.request_with_connection(
+        Self::request_with_connection(
             method,
             url,
             output,
@@ -741,7 +740,6 @@ impl Cache {
 
     #[allow(clippy::too_many_arguments)]
     fn request_via_command(
-        &self,
         method: &str,
         url: &str,
         output: &Path,
@@ -856,7 +854,6 @@ impl Cache {
 
     #[allow(clippy::too_many_arguments)]
     fn request_with_connection(
-        &self,
         method: &str,
         url: &str,
         output: &Path,
@@ -1050,6 +1047,60 @@ fn decompress_blob_and_hash(
     }
     writer.flush()?;
     Ok(hex(&hasher.finalize()))
+}
+
+/// Use the mirror only for pinned bytes. Keep failed HTTP bodies away from
+/// the upstream destination (in particular, `gh release download` won't overwrite it).
+pub fn fetch_toolchain_archive(hash: &str, archive: &Path) -> Result<bool> {
+    let Ok(base) = std::env::var("CORGI_TOOLCHAIN_MIRROR") else {
+        return Ok(false);
+    };
+    if hash.is_empty() || base.is_empty() {
+        return Ok(false);
+    }
+    validate_hash(hash)?;
+    validate_base_url(&base).context("invalid CORGI_TOOLCHAIN_MIRROR")?;
+    let credentials = match ReadAccess::for_url(&base)? {
+        ReadAccess::Disabled => return Ok(false),
+        ReadAccess::Public => None,
+        ReadAccess::Authenticated(credentials) => Some(credentials),
+    };
+    let tmp = Temporary::new(archive.parent().context("missing archive parent")?)?;
+    let result = Cache::request(
+        "GET",
+        &format!("{}/sha256/{hash}", base.trim_end_matches('/')),
+        &tmp.0,
+        None,
+        credentials.as_ref(),
+        MAX_BLOB,
+        &AtomicBool::new(false),
+        &[],
+        RequestTimeouts {
+            max_time: Some(Duration::from_secs(120)),
+            ..RequestTimeouts::DOWNLOAD_BLOB
+        },
+    );
+    match result {
+        Ok(200) => {
+            let actual = crate::store::sha256_file(&tmp.0)?;
+            ensure!(
+                actual == hash,
+                "toolchain mirror sha256 mismatch: expected {hash}, got {actual}"
+            );
+            fs::rename(&tmp.0, archive)?;
+            crate::build::status!("Restored", "toolchain archive {hash} from mirror");
+            Ok(true)
+        }
+        Ok(404) => Ok(false),
+        Ok(status) => {
+            eprintln!("corgi warning: toolchain mirror returned HTTP {status}; trying upstream");
+            Ok(false)
+        }
+        Err(error) => {
+            eprintln!("corgi warning: toolchain mirror unavailable: {error:#}; trying upstream");
+            Ok(false)
+        }
+    }
 }
 
 fn validate_hash(hash: &str) -> Result<()> {

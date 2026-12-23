@@ -110,7 +110,8 @@ pub fn splat_sdk(xwin: &Path, work: &Path) -> Result<PathBuf> {
         .arg(work)
         .args(["splat", "--output"])
         .arg(&output)
-        .stdout(Stdio::inherit());
+        // `corgi toolchain` reserves stdout for the installed directory.
+        .stdout(Stdio::from(std::io::stderr()));
 
     let mut delays = [1, 2].into_iter();
     loop {

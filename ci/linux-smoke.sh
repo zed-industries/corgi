@@ -17,9 +17,9 @@ test "$("$self_bin" --version)" = "$(./target/debug/corgi --version)"
 export CORGI_STORE="$temp_root/store"
 
 # Fetch the SDK outside the checkout in a separate store while the first
-# native build installs Rust and Zig. Only the SDK, not xwin, is copied below.
+# native build installs Rust and Zig. Mirror only the SDK, not xwin.
 seed="$temp_root/seed"
-(cd "$temp_root" && CORGI_STORE="$seed" "$self_bin" fetch --windows-sdk) &
+(cd "$temp_root" && CORGI_STORE="$seed" XWIN_HTTP_RETRY=3 "$self_bin" toolchain --windows-sdk > sdk-path) &
 sdk_pid=$!
 
 fixture="$temp_root/native-fixture"
@@ -341,7 +341,33 @@ pub extern "system" fn answer() -> u32 { 42 }
 EOF
 cargo generate-lockfile --offline --manifest-path "$windows_dll/Cargo.toml"
 wait "$sdk_pid"
-cp -a "$seed"/tools/windows-sdk-* "$CORGI_STORE/tools/"
+sdk="$(cat "$temp_root/sdk-path")"
+dest="$("$self_bin" toolchain --windows-sdk --path-only)"
+test ! -e "$dest"
+test "${sdk##*/}" = "${dest##*/}"
+mkdir -p "$temp_root/mirror/sha256"
+tar -cf "$temp_root/archive" -C "$sdk" crt sdk
+digest="$(sha256sum "$temp_root/archive" | cut -d' ' -f1)"
+mv "$temp_root/archive" "$temp_root/mirror/sha256/$digest"
+python3 - "$self_bin" "$temp_root/mirror" "$dest" "$digest" <<'EOF'
+import functools, http.server, os, pathlib, subprocess, sys, threading
+binary, mirror, dest, digest = sys.argv[1:]
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=mirror)
+with http.server.HTTPServer(("127.0.0.1", 0), handler) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    os.environ["CORGI_TOOLCHAIN_MIRROR"] = f"http://127.0.0.1:{server.server_port}"
+    os.environ["CORGI_WINDOWS_SDK_ARCHIVE"] = f"{pathlib.Path(dest).name}:{digest}"
+    archive = pathlib.Path(mirror, "sha256", digest)
+    original = archive.rename(archive.with_suffix(".tar"))
+    archive.write_bytes(b"corrupt")
+    cmd = [binary, "toolchain", "--windows-sdk"]
+    failed = subprocess.run(cmd, capture_output=True)
+    assert failed.returncode and b"sha256 mismatch" in failed.stderr, failed
+    assert not pathlib.Path(dest).exists()
+    original.replace(archive)
+    assert subprocess.check_output(cmd, text=True).strip() == dest
+    server.shutdown()
+EOF
 for win_target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
   for profile_flag in "" "--release"; do
     (cd "$windows_fixture" && "$self_bin" build \

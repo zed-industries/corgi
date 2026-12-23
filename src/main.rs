@@ -453,11 +453,27 @@ fn real_main() -> Result<()> {
                         &args.args,
                     )
                 }
-                cli::Command::Toolchain => {
-                    println!("{}", build::toolchain(&store, &dir)?.display());
+                cli::Command::Toolchain {
+                    windows_sdk,
+                    macos_sdk,
+                    zig,
+                    path_only,
+                } => {
+                    let path = if windows_sdk {
+                        build::windows_sdk(&store, path_only)?
+                    } else if macos_sdk {
+                        build::macos_sdk(&store, path_only)?
+                    } else if zig {
+                        build::zig_directory(&store, path_only)?
+                    } else {
+                        build::toolchain(&store, &dir)?
+                    };
+                    println!("{}", path.display());
                     Ok(())
                 }
-                cli::Command::Fetch { windows_sdk: true } => build::fetch_windows_sdk(&store),
+                cli::Command::Fetch { windows_sdk: true } => {
+                    build::windows_sdk(&store, false).map(drop)
+                }
                 cli::Command::Fetch { windows_sdk: false } => build::fetch(store, &dir),
                 cli::Command::Clean(args) => build::clean(&store, args.cache, args.older_than),
                 cli::Command::Cache {

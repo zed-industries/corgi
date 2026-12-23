@@ -38,14 +38,6 @@ fn consecutive_requests_reuse_the_same_connection() {
 #[test]
 fn signed_requests_reuse_the_same_connection() {
     let (url, server) = serve_two_requests(true);
-    let cache = Cache::new(Config {
-        read_url: url.clone(),
-        macos_cache_path: None,
-        op_access_key_id: None,
-        op_secret_access_key: None,
-        max_executable_bytes: DEFAULT_MAX_EXECUTABLE_BYTES,
-    })
-    .unwrap();
     let credentials = Credentials {
         access: "fixture-access".into(),
         secret: "fixture-secret".into(),
@@ -54,19 +46,18 @@ fn signed_requests_reuse_the_same_connection() {
     let url = format!("{url}/corgi/v4/actions/{}.json", "a".repeat(64));
     for _ in 0..2 {
         assert_eq!(
-            cache
-                .request_with_connection(
-                    "GET",
-                    &url,
-                    &output.0,
-                    None,
-                    Some(&credentials),
-                    MAX_RECORD,
-                    &AtomicBool::new(false),
-                    &[],
-                    RequestTimeouts::METADATA,
-                )
-                .unwrap(),
+            Cache::request_with_connection(
+                "GET",
+                &url,
+                &output.0,
+                None,
+                Some(&credentials),
+                MAX_RECORD,
+                &AtomicBool::new(false),
+                &[],
+                RequestTimeouts::METADATA,
+            )
+            .unwrap(),
             200
         );
     }

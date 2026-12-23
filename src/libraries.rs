@@ -230,6 +230,7 @@ pub fn ensure_sysroot<'a>(
             &library.auth,
             &library.sha256,
             &archive,
+            std::iter::empty(),
         )?;
         unpack_archive(&archive, &staging, &work)
             .with_context(|| format!("unpacking library {}", library.name))?;

@@ -3384,6 +3384,10 @@ fn ensure_tool_shims(
     Ok(Some(dir))
 }
 
+fn tool_dir(store: &Store, name: &str, version: &str) -> PathBuf {
+    store.root.join("tools").join(format!("{name}-{version}"))
+}
+
 /// Fetch + verify + unpack a pinned tool into the store (atomic, lock-free).
 fn ensure_tool(store: &Store, t: &ToolSpec) -> Result<PathBuf> {
     ensure_tool_with_mirrors(store, t, std::iter::empty())
@@ -3395,10 +3399,7 @@ fn ensure_tool_with_mirrors(
     mirrors: impl Iterator<Item = String>,
 ) -> Result<PathBuf> {
     let exported = if !t.bin.is_empty() { &t.bin } else { &t.path };
-    let dest = store
-        .root
-        .join("tools")
-        .join(format!("{}-{}", t.name, t.version));
+    let dest = tool_dir(store, &t.name, &t.version);
     if dest.join(exported).exists() {
         touch_tool_marker(&dest);
         return Ok(dest.join(exported));
@@ -3421,7 +3422,9 @@ fn ensure_tool_with_mirrors(
     let unpack = work.join("unpack");
     fs::create_dir_all(&unpack)?;
     let archive = work.join("archive");
-    download_tool(t, mirrors, &archive)?;
+    download_pinned(
+        "tool", &t.name, &t.url, &t.auth, &t.sha256, &archive, mirrors,
+    )?;
     unpack_tar_or_zip(&archive, &unpack)
         .with_context(|| format!("unpack failed for tool {}", t.name))?;
     if !unpack.join(exported).exists() {
@@ -3436,26 +3439,6 @@ fn ensure_tool_with_mirrors(
     touch_tool_marker(&dest);
     fs::remove_dir_all(&work).ok();
     Ok(dest.join(exported))
-}
-
-fn download_tool(
-    t: &ToolSpec,
-    mirrors: impl Iterator<Item = String>,
-    archive: &Path,
-) -> Result<()> {
-    for url in mirrors {
-        // Don't send curlrc credentials to mirrors or let a slow mirror stall fallback.
-        let mut curl = crate::curl();
-        curl.args(["-q", "--proto", "=https", "--max-filesize", "128M"])
-            .args(["--connect-timeout", "4", "--max-time", "15"]);
-        match download_public(&mut curl, &url, archive)
-            .and_then(|()| verify_archive("tool", &t.name, &t.sha256, archive))
-        {
-            Ok(()) => return Ok(()),
-            Err(error) => status!("Retrying", "{} mirror {url}: {error:#}", t.name),
-        }
-    }
-    download_pinned("tool", &t.name, &t.url, &t.auth, &t.sha256, archive)
 }
 
 fn download_public(curl: &mut Command, url: &str, archive: &Path) -> Result<()> {
@@ -3485,7 +3468,23 @@ pub(crate) fn download_pinned(
     auth: &str,
     sha256: &str,
     archive: &Path,
+    mirrors: impl Iterator<Item = String>,
 ) -> Result<()> {
+    if crate::remote::fetch_toolchain_archive(sha256, archive)? {
+        return Ok(());
+    }
+    for mirror in mirrors {
+        // Don't send curlrc credentials to mirrors or let a slow mirror stall fallback.
+        let mut curl = crate::curl();
+        curl.args(["-q", "--proto", "=https", "--max-filesize", "128M"])
+            .args(["--connect-timeout", "4", "--max-time", "15"]);
+        match download_public(&mut curl, &mirror, archive)
+            .and_then(|()| verify_archive(kind, name, sha256, archive))
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => status!("Retrying", "{name} mirror {mirror}: {error:#}"),
+        }
+    }
     match auth {
         "" => download_public(&mut crate::curl(), url, archive)?,
         "github" => {
@@ -3588,12 +3587,7 @@ fn pinned_macos_tool(
             hosts: Vec::new(),
             auth: String::new(),
         },
-    )?;
-    Ok(store
-        .root
-        .join("tools")
-        .join(format!("{name}-{version}"))
-        .join(exported))
+    )
 }
 
 fn wrapper_identity(tool_version: &str, settings: impl Serialize) -> Result<String> {
@@ -3634,6 +3628,23 @@ fn wrapper_directory(store: &Store, prefix: &str, identity: &str) -> Result<Path
         .join(format!("{prefix}-{}", &directory_identity[..16])))
 }
 
+pub fn macos_sdk(store: &Store, path_only: bool) -> Result<PathBuf> {
+    use crate::macos::{validate_sdk, SDK_ARCHIVE_ROOT, SDK_SHA256, SDK_URL, SDK_VERSION};
+    if path_only {
+        return Ok(tool_dir(store, "macos-sdk", SDK_VERSION).join(SDK_ARCHIVE_ROOT));
+    }
+    let sdk = pinned_macos_tool(
+        store,
+        "macos-sdk",
+        SDK_VERSION,
+        SDK_URL.into(),
+        Some(SDK_SHA256),
+        SDK_ARCHIVE_ROOT,
+    )?;
+    validate_sdk(&sdk)?;
+    Ok(sdk)
+}
+
 fn ensure_macos(
     store: &Store,
     host: &str,
@@ -3646,15 +3657,7 @@ fn ensure_macos(
     let include_metal = host.ends_with("-apple-darwin");
     let asset = crate::zig::asset(host)?;
     let zig = ensure_zig_executable(store, host)?;
-    let sdk = pinned_macos_tool(
-        store,
-        "macos-sdk",
-        crate::macos::SDK_VERSION,
-        crate::macos::SDK_URL.into(),
-        Some(crate::macos::SDK_SHA256),
-        crate::macos::SDK_ARCHIVE_ROOT,
-    )?;
-    crate::macos::validate_sdk(&sdk)?;
+    let sdk = macos_sdk(store, false)?;
     let metal = if include_metal {
         let metal = pinned_macos_tool(
             store,
@@ -3801,23 +3804,15 @@ fn ensure_darwin_compiler_rt(store: &Store) -> Result<PathBuf> {
     fs::create_dir_all(&unpack)?;
     let archive = work.join("archive");
     let archive_url = crate::libclang::url("aarch64-apple-darwin")?;
-    let st = crate::curl()
-        .args(["-sSfL", "-o"])
-        .arg(&archive)
-        .arg(&archive_url)
-        .status()?;
-    if !st.success() {
-        bail!("downloading Darwin compiler-rt archive failed: {archive_url}");
-    }
-    if let Some(expected) = expected {
-        let actual = crate::store::sha256_file(&archive)?;
-        if actual != expected {
-            bail!(
-                "sha256 mismatch for Darwin compiler-rt: pin is {expected}, archive is {actual} \
-                 (from {archive_url})"
-            );
-        }
-    }
+    download_pinned(
+        "tool",
+        "Darwin compiler-rt",
+        &archive_url,
+        "",
+        expected.unwrap_or_default(),
+        &archive,
+        std::iter::empty(),
+    )?;
     let file = fs::File::open(&archive)?;
     let decoder = zstd::stream::read::Decoder::new(file)
         .with_context(|| format!("opening zstd stream for {archive_url}"))?;
@@ -3880,32 +3875,51 @@ fn ensure_xwin_executable(store: &Store, host: &str) -> Result<PathBuf> {
     ensure_tool(store, &spec)
 }
 
-pub fn fetch_windows_sdk(store: &Store) -> Result<()> {
+pub fn windows_sdk(store: &Store, path_only: bool) -> Result<PathBuf> {
     let host = HostPlatform::current()?.triple();
-    ensure_windows_sdk(store, &host)?;
-    Ok(())
+    crate::windows::xwin_asset(&host)?;
+    if path_only {
+        return Ok(windows_sdk_dir(store));
+    }
+    ensure_windows_sdk(store, &host)
+}
+
+fn windows_sdk_dir(store: &Store) -> PathBuf {
+    store
+        .root
+        .join("tools")
+        .join(crate::windows::sdk_dir_name())
 }
 
 fn ensure_windows_sdk(store: &Store, host: &str) -> Result<PathBuf> {
-    let dest = store
-        .root
-        .join("tools")
-        .join(crate::windows::sdk_dir_name());
+    let dest = windows_sdk_dir(store);
     if crate::windows::validate_sdk(&dest).is_ok() {
         touch_tool_marker(&dest);
         return Ok(dest);
     }
-    let xwin = ensure_xwin_executable(store, host)?;
-    status!(
-        "Installing",
-        "Windows SDK {} + CRT {} via xwin",
-        crate::windows::SDK_VERSION,
-        crate::windows::CRT_VERSION
-    );
     let work = store.tmp_path("windows-sdk");
     let _cleanup = compiler_race::Staging(vec![work.clone()]);
     fs::create_dir(&work)?;
-    let staging = crate::windows::splat_sdk(&xwin, &work)?;
+    // xwin assembles many upstream packages. Bind the separately trusted
+    // archive pin to this exact SDK/CRT pair before consulting the mirror.
+    let pin = std::env::var("CORGI_WINDOWS_SDK_ARCHIVE").unwrap_or_default();
+    let archive = work.join("archive");
+    let digest = pin.strip_prefix(&format!("{}:", crate::windows::sdk_dir_name()));
+    let staging = if crate::remote::fetch_toolchain_archive(digest.unwrap_or_default(), &archive)? {
+        let sdk = work.join("sdk");
+        fs::create_dir(&sdk)?;
+        unpack_tar_or_zip(&archive, &sdk)?;
+        sdk
+    } else {
+        let xwin = ensure_xwin_executable(store, host)?;
+        status!(
+            "Installing",
+            "Windows SDK {} + CRT {} via xwin",
+            crate::windows::SDK_VERSION,
+            crate::windows::CRT_VERSION
+        );
+        crate::windows::splat_sdk(&xwin, &work)?
+    };
     crate::windows::validate_sdk(&staging)?;
     fs::create_dir_all(dest.parent().unwrap())?;
     match fs::rename(&staging, &dest) {
@@ -4013,6 +4027,15 @@ fn ensure_windows(
         bindgen_args,
         identity,
     })
+}
+
+pub fn zig_directory(store: &Store, path_only: bool) -> Result<PathBuf> {
+    let host = HostPlatform::current()?.triple();
+    if !path_only {
+        ensure_zig_executable(store, &host)?;
+    }
+    let asset = crate::zig::asset(&host)?;
+    Ok(tool_dir(store, "zig", crate::zig::VERSION).join(crate::zig::archive_root(&asset)))
 }
 
 fn ensure_zig_executable(store: &Store, host: &str) -> Result<PathBuf> {
@@ -4222,23 +4245,15 @@ fn ensure_llvm_tools(store: &Store, host: &str) -> Result<PathBuf> {
 
     let archive = work.join("archive");
     let archive_url = crate::libclang::url(host)?;
-    let st = crate::curl()
-        .args(["-sSfL", "-o"])
-        .arg(&archive)
-        .arg(&archive_url)
-        .status()?;
-    if !st.success() {
-        bail!("downloading llvm-tools archive failed: {archive_url}");
-    }
-    if let Some(expected) = crate::libclang::expected_sha256(host) {
-        let actual = crate::store::sha256_file(&archive)?;
-        if actual != expected {
-            bail!(
-                "sha256 mismatch for llvm-tools: pin is {expected}, archive is {actual} \
-                 (from {archive_url})"
-            );
-        }
-    }
+    download_pinned(
+        "tool",
+        "llvm-tools",
+        &archive_url,
+        "",
+        crate::libclang::expected_sha256(host).unwrap_or_default(),
+        &archive,
+        std::iter::empty(),
+    )?;
 
     let st = Command::new("tar")
         .arg("-xf")

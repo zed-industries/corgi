@@ -148,8 +148,28 @@ pub enum Command {
     /// Format sources with the pinned toolchain
     Fmt(FmtArgs),
 
-    /// Install the project's Rust toolchain if needed and print its absolute directory
-    Toolchain,
+    /// Print the absolute directory of the project's Rust toolchain or a pinned component
+    ///
+    /// Install on demand. Set CORGI_TOOLCHAIN_MIRROR to an HTTP(S) base URL
+    /// serving original pinned archives at sha256/<lowercase hex digest>.
+    /// Private R2 buckets use the same per-bucket credentials file as the cache.
+    /// A miss or network failure falls back to upstream; a bad digest is fatal.
+    Toolchain {
+        /// Windows SDK and CRT (Linux). To mirror the assembled directory, set
+        /// CORGI_WINDOWS_SDK_ARCHIVE to <directory basename>:<sha256> of a
+        /// tar archive containing crt/ and sdk/ at its root.
+        #[arg(long, group = "component")]
+        windows_sdk: bool,
+        /// macOS SDK, including SDKSettings.json
+        #[arg(long, group = "component")]
+        macos_sdk: bool,
+        /// Host Zig distribution, including the zig executable
+        #[arg(long, group = "component")]
+        zig: bool,
+        /// Print the component's expected location without installing it
+        #[arg(long, requires = "component")]
+        path_only: bool,
+    },
 
     /// Fetch dependencies into the shared cache
     Fetch {
