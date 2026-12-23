@@ -1049,21 +1049,21 @@ fn decompress_blob_and_hash(
     Ok(hex(&hasher.finalize()))
 }
 
-/// Use the mirror only for pinned bytes. Keep failed HTTP bodies away from
+/// Cache only pinned bytes. Keep failed HTTP bodies away from
 /// the upstream destination (in particular, `gh release download` won't overwrite it).
 pub fn fetch_toolchain_archive(name: &str, hash: &str, archive: &Path) -> Result<bool> {
-    let Ok(base) = std::env::var("CORGI_TOOLCHAIN_MIRROR") else {
+    let Ok(base) = std::env::var("CORGI_TOOLCHAIN_CACHE") else {
         return Ok(false);
     };
     if hash.is_empty() || base.is_empty() {
         return Ok(false);
     }
     validate_hash(hash)?;
-    validate_base_url(&base).context("invalid CORGI_TOOLCHAIN_MIRROR")?;
+    validate_base_url(&base).context("invalid CORGI_TOOLCHAIN_CACHE")?;
     let fallback = |reason: &str| {
-        mirror_diagnostic(
+        toolchain_cache_diagnostic(
             "warning",
-            &format!("toolchain mirror: {name} (sha256/{hash}): {reason}; trying upstream"),
+            &format!("toolchain cache: {name} (sha256/{hash}): {reason}; trying upstream"),
         );
         Ok(false)
     };
@@ -1092,26 +1092,26 @@ pub fn fetch_toolchain_archive(name: &str, hash: &str, archive: &Path) -> Result
             let actual = crate::store::sha256_file(&tmp.0)?;
             if actual != hash {
                 let message = format!(
-                    "toolchain mirror sha256 mismatch for {name}: expected {hash}, got {actual}; refusing to install"
+                    "toolchain cache sha256 mismatch for {name}: expected {hash}, got {actual}; refusing to install"
                 );
                 if std::env::var_os("GITHUB_ACTIONS").is_some() {
-                    mirror_diagnostic("error", &message);
+                    toolchain_cache_diagnostic("error", &message);
                 }
                 bail!("{message}");
             }
             fs::rename(&tmp.0, archive)?;
-            crate::build::status!("Restored", "toolchain archive {hash} from mirror");
+            crate::build::status!("Restored", "{name} archive {hash} from toolchain cache");
             Ok(true)
         }
-        // Partial mirrors need not carry every project-specific tool and library.
+        // The cache need not carry every project-specific tool and library.
         Ok(404) if !matches!(name, "windows-sdk" | "macos-sdk" | "zig") => Ok(false),
-        Ok(404) => fallback("missing archive (HTTP 404); refresh the mirror"),
+        Ok(404) => fallback("cache miss (HTTP 404); repopulate the toolchain cache"),
         Ok(status) => fallback(&format!("HTTP {status}")),
         Err(error) => fallback(&format!("unavailable: {error:#}")),
     }
 }
 
-fn mirror_diagnostic(level: &str, message: &str) {
+fn toolchain_cache_diagnostic(level: &str, message: &str) {
     if std::env::var_os("GITHUB_ACTIONS").is_some() {
         let escaped = message
             .replace('%', "%25")

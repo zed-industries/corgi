@@ -5,7 +5,7 @@ temp_root="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/corgi-linux-smoke.XXXXXX
 # On an early failure, let outstanding work finish before removing its store.
 trap 'wait; rm -rf "$temp_root"' EXIT
 unset CORGI_RUST_TOOLCHAIN CORGI_CC CORGI_NATIVE_RUNTIME_ROOTS
-unset CORGI_TOOLCHAIN_MIRROR CORGI_WINDOWS_SDK_ARCHIVE
+unset CORGI_TOOLCHAIN_CACHE
 
 # Reuse bootstrap dependencies, but make the checkout compile its own binary.
 self_target="$temp_root/self-target"
@@ -18,7 +18,7 @@ test "$("$self_bin" --version)" = "$(./target/debug/corgi --version)"
 export CORGI_STORE="$temp_root/store"
 
 # Fetch the SDK outside the checkout in a separate store while the first
-# native build installs Rust and Zig. Mirror only the SDK, not xwin.
+# native build installs Rust and Zig. Cache only the SDK, not xwin.
 seed="$temp_root/seed"
 (cd "$temp_root" && CORGI_STORE="$seed" XWIN_HTTP_RETRY=3 "$self_bin" toolchain --windows-sdk > sdk-path) &
 sdk_pid=$!
@@ -346,37 +346,34 @@ sdk="$(cat "$temp_root/sdk-path")"
 dest="$("$self_bin" toolchain --windows-sdk --path-only)"
 test ! -e "$dest"
 test "${sdk##*/}" = "${dest##*/}"
-mkdir -p "$temp_root/mirror/sha256"
+mkdir -p "$temp_root/toolchain-cache/sha256"
 bash ci/package-windows-sdk.sh "$sdk" "$temp_root/archive"
 digest="$(sha256sum "$temp_root/archive" | cut -d' ' -f1)"
 echo "Windows SDK ${sdk##*/} archive SHA-256: $digest"
-mv "$temp_root/archive" "$temp_root/mirror/sha256/$digest"
-python3 - "$self_bin" "$temp_root/mirror" "$dest" "$digest" <<'EOF'
+test "$digest" = "$("$self_bin" toolchain --windows-sdk --sha256)"
+mv "$temp_root/archive" "$temp_root/toolchain-cache/sha256/$digest"
+python3 - "$self_bin" "$temp_root/toolchain-cache" "$dest" "$digest" <<'EOF'
 import functools, http.server, os, pathlib, subprocess, sys, threading
-binary, mirror, dest, digest = sys.argv[1:]
-handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=mirror)
+binary, cache, dest, digest = sys.argv[1:]
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=cache)
 with http.server.HTTPServer(("127.0.0.1", 0), handler) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    os.environ["CORGI_TOOLCHAIN_MIRROR"] = f"http://127.0.0.1:{server.server_port}"
-    archive = pathlib.Path(mirror, "sha256", digest)
+    os.environ["CORGI_TOOLCHAIN_CACHE"] = f"http://127.0.0.1:{server.server_port}"
+    archive = pathlib.Path(cache, "sha256", digest)
     original = archive.rename(archive.with_suffix(".tar"))
     cmd = [binary, "toolchain", "--windows-sdk"]
-    # Allow the loopback mirror but fail any upstream download immediately.
-    curl = pathlib.Path(mirror, "curl")
+    # Allow the loopback cache but fail any upstream download immediately.
+    curl = pathlib.Path(cache, "curl")
     curl.write_text('#!/bin/bash\n[[ "$*" == *http://127.0.0.1:* ]] || exit 1\nexec curl "$@"\n')
     curl.chmod(0o755)
     os.environ["CORGI_CURL"] = str(curl)
     os.environ["GITHUB_ACTIONS"] = "true"
     miss = subprocess.run(cmd, capture_output=True, text=True)
     assert miss.returncode and "::warning::" in miss.stderr and "HTTP 404" in miss.stderr, miss
-    assert digest in miss.stderr and "trying upstream" in miss.stderr, (
-        f"Check SDK_ARCHIVE_SHA256 in src/windows.rs against {digest}", miss
-    )
+    assert digest in miss.stderr and "trying upstream" in miss.stderr, miss
     archive.write_bytes(b"corrupt")
     failed = subprocess.run(cmd, capture_output=True, text=True)
-    assert failed.returncode and "::error::" in failed.stderr and "sha256 mismatch" in failed.stderr, (
-        f"Check SDK_ARCHIVE_SHA256 in src/windows.rs against {digest}", failed
-    )
+    assert failed.returncode and "::error::" in failed.stderr and "sha256 mismatch" in failed.stderr, failed
     assert "trying upstream" not in failed.stderr, failed
     assert not pathlib.Path(dest).exists()
     del os.environ["CORGI_CURL"]

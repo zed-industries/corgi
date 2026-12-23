@@ -150,14 +150,12 @@ pub enum Command {
 
     /// Print the absolute directory of the project's Rust toolchain or a pinned component
     ///
-    /// Install on demand. Set CORGI_TOOLCHAIN_MIRROR to an HTTP(S) base URL
+    /// Install on demand. Set CORGI_TOOLCHAIN_CACHE to an HTTP(S) base URL
     /// serving original pinned archives at sha256/<lowercase hex digest>.
-    /// Private R2 buckets use the same per-bucket credentials file as the cache.
+    /// Private R2 buckets use the same per-bucket credentials file as the build cache.
     /// A miss or network failure falls back to upstream; a bad digest is fatal.
     Toolchain {
         /// Windows SDK and CRT (Linux). Corgi pins the assembled archive.
-        /// For custom packaging, CORGI_WINDOWS_SDK_ARCHIVE overrides the pin
-        /// for a matching <directory basename>:<sha256> (tar with crt/ and sdk/).
         #[arg(long, group = "component")]
         windows_sdk: bool,
         /// macOS SDK, including SDKSettings.json
@@ -169,6 +167,9 @@ pub enum Command {
         /// Print the component's expected location without installing it
         #[arg(long, requires = "component")]
         path_only: bool,
+        /// Print the pinned archive SHA-256 without installing the component
+        #[arg(long, requires = "component", conflicts_with = "path_only")]
+        sha256: bool,
     },
 
     /// Fetch dependencies into the shared cache

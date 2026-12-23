@@ -458,7 +458,19 @@ fn real_main() -> Result<()> {
                     macos_sdk,
                     zig,
                     path_only,
+                    sha256,
                 } => {
+                    if sha256 {
+                        let digest = if windows_sdk {
+                            windows::SDK_ARCHIVE_SHA256
+                        } else if macos_sdk {
+                            macos::SDK_SHA256
+                        } else {
+                            build::zig_archive_sha256()?
+                        };
+                        println!("{digest}");
+                        return Ok(());
+                    }
                     let path = if windows_sdk {
                         build::windows_sdk(&store, path_only)?
                     } else if macos_sdk {

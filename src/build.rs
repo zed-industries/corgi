@@ -3900,12 +3900,8 @@ fn ensure_windows_sdk(store: &Store, host: &str) -> Result<PathBuf> {
     let work = store.tmp_path("windows-sdk");
     let _cleanup = compiler_race::Staging(vec![work.clone()]);
     fs::create_dir(&work)?;
-    // Older consumers may still supply a custom archive for a previous SDK.
-    let pin = std::env::var("CORGI_WINDOWS_SDK_ARCHIVE").unwrap_or_default();
     let archive = work.join("archive");
-    let digest = pin
-        .strip_prefix(&format!("{}:", crate::windows::sdk_dir_name()))
-        .unwrap_or(crate::windows::SDK_ARCHIVE_SHA256);
+    let digest = crate::windows::SDK_ARCHIVE_SHA256;
     let staging = if crate::remote::fetch_toolchain_archive("windows-sdk", digest, &archive)? {
         let sdk = work.join("sdk");
         fs::create_dir(&sdk)?;
@@ -4028,6 +4024,10 @@ fn ensure_windows(
         bindgen_args,
         identity,
     })
+}
+
+pub fn zig_archive_sha256() -> Result<&'static str> {
+    Ok(crate::zig::asset(&HostPlatform::current()?.triple())?.sha256)
 }
 
 pub fn zig_directory(store: &Store, path_only: bool) -> Result<PathBuf> {
