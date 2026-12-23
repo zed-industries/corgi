@@ -2,6 +2,11 @@ name: Populate Corgi toolchain cache
 
 on:
   workflow_dispatch:
+  # Publish uses GITHUB_TOKEN, which won't trigger a release event. Run the
+  # writer from main rather than granting the release tag write access.
+  workflow_run:
+    workflows: ["Publish Corgi"]
+    types: [completed]
 
 permissions:
   contents: read
@@ -9,7 +14,13 @@ permissions:
 
 jobs:
   populate:
-    if: github.repository == 'zed-industries/corgi' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'zed-industries/corgi' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.path == '.github/workflows/publish.yml' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
     # Restrict this environment to main. Consumers get separate read-only
     # tokens and never need access to this environment or the compiler cache.
     environment: corgi-toolchains-write
@@ -29,11 +40,33 @@ jobs:
           run=$(bash ci/verified-test-run.sh)
           test -n "$run" || { echo "::error::No successful Test Corgi push for $GITHUB_SHA"; exit 1; }
           echo "Verified $run"
-      - name: Install the published version from Cargo.toml
+      - name: Select the published release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHED_TAG: ${{ github.event.workflow_run.head_branch }}
+          PUBLISHED_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-          CORGI_VERSION="$version" CORGI_INSTALL_DIR="$RUNNER_TEMP/bin" sh install.sh
-          test "$("$RUNNER_TEMP/bin/corgi" --version)" = "corgi $version"
+          set -euo pipefail
+          # main may already name an unpublished version. Manual runs repair latest.
+          tag=$PUBLISHED_TAG
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Expected a Corgi release tag"; exit 1; }
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" |
+              jq -e --arg sha "$PUBLISHED_SHA" '.target_commitish == $sha and .draft == false' >/dev/null ||
+              { echo "::error::No published release for $tag at $PUBLISHED_SHA"; exit 1; }
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "### Toolchain cache for $tag" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install the published Corgi
+        env:
+          CORGI_VERSION: ${{ steps.release.outputs.tag }}
+        run: |
+          CORGI_INSTALL_DIR="$RUNNER_TEMP/bin" sh install.sh
+          test "$("$RUNNER_TEMP/bin/corgi" --version)" = "corgi ${CORGI_VERSION#v}"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Prepare verified archives
         id: archives
