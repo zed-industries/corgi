@@ -8,12 +8,16 @@ mirror=${1:?usage: verify-toolchains.sh PREPARED_DIR}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export CORGI_STORE="$work/store"
-CORGI_WINDOWS_SDK_ARCHIVE=$(cat "$mirror/windows-sdk.pin")
-export CORGI_WINDOWS_SDK_ARCHIVE
 corgi=${CORGI_BIN:-corgi}
+unset CORGI_WINDOWS_SDK_ARCHIVE
+windows_pin=$(cat "$mirror/windows-sdk.pin")
+# The first mirror-capable release predates the embedded Windows pin.
+if [[ $("$corgi" --version) == 'corgi 0.1.145' ]]; then
+  export CORGI_WINDOWS_SDK_ARCHIVE="$windows_pin"
+fi
 for component in windows-sdk macos-sdk zig; do
   if [[ $component == windows-sdk ]]; then
-    digest=${CORGI_WINDOWS_SDK_ARCHIVE#*:}
+    digest=${windows_pin#*:}
   else
     digest=$(cat "$mirror/$component.sha256")
   fi

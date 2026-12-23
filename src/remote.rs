@@ -1051,7 +1051,7 @@ fn decompress_blob_and_hash(
 
 /// Use the mirror only for pinned bytes. Keep failed HTTP bodies away from
 /// the upstream destination (in particular, `gh release download` won't overwrite it).
-pub fn fetch_toolchain_archive(hash: &str, archive: &Path) -> Result<bool> {
+pub fn fetch_toolchain_archive(name: &str, hash: &str, archive: &Path) -> Result<bool> {
     let Ok(base) = std::env::var("CORGI_TOOLCHAIN_MIRROR") else {
         return Ok(false);
     };
@@ -1060,8 +1060,15 @@ pub fn fetch_toolchain_archive(hash: &str, archive: &Path) -> Result<bool> {
     }
     validate_hash(hash)?;
     validate_base_url(&base).context("invalid CORGI_TOOLCHAIN_MIRROR")?;
+    let fallback = |reason: &str| {
+        mirror_diagnostic(
+            "warning",
+            &format!("toolchain mirror: {name} (sha256/{hash}): {reason}; trying upstream"),
+        );
+        Ok(false)
+    };
     let credentials = match ReadAccess::for_url(&base)? {
-        ReadAccess::Disabled => return Ok(false),
+        ReadAccess::Disabled => return fallback("missing R2 reader credentials"),
         ReadAccess::Public => None,
         ReadAccess::Authenticated(credentials) => Some(credentials),
     };
@@ -1083,23 +1090,36 @@ pub fn fetch_toolchain_archive(hash: &str, archive: &Path) -> Result<bool> {
     match result {
         Ok(200) => {
             let actual = crate::store::sha256_file(&tmp.0)?;
-            ensure!(
-                actual == hash,
-                "toolchain mirror sha256 mismatch: expected {hash}, got {actual}"
-            );
+            if actual != hash {
+                let message = format!(
+                    "toolchain mirror sha256 mismatch for {name}: expected {hash}, got {actual}; refusing to install"
+                );
+                if std::env::var_os("GITHUB_ACTIONS").is_some() {
+                    mirror_diagnostic("error", &message);
+                }
+                bail!("{message}");
+            }
             fs::rename(&tmp.0, archive)?;
             crate::build::status!("Restored", "toolchain archive {hash} from mirror");
             Ok(true)
         }
-        Ok(404) => Ok(false),
-        Ok(status) => {
-            eprintln!("corgi warning: toolchain mirror returned HTTP {status}; trying upstream");
-            Ok(false)
-        }
-        Err(error) => {
-            eprintln!("corgi warning: toolchain mirror unavailable: {error:#}; trying upstream");
-            Ok(false)
-        }
+        // Partial mirrors need not carry every project-specific tool and library.
+        Ok(404) if !matches!(name, "windows-sdk" | "macos-sdk" | "zig") => Ok(false),
+        Ok(404) => fallback("missing archive (HTTP 404); refresh the mirror"),
+        Ok(status) => fallback(&format!("HTTP {status}")),
+        Err(error) => fallback(&format!("unavailable: {error:#}")),
+    }
+}
+
+fn mirror_diagnostic(level: &str, message: &str) {
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        let escaped = message
+            .replace('%', "%25")
+            .replace('\r', "%0D")
+            .replace('\n', "%0A");
+        eprintln!("::{level}::{escaped}");
+    } else {
+        eprintln!("corgi {level}: {message}");
     }
 }
 

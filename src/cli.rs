@@ -155,9 +155,9 @@ pub enum Command {
     /// Private R2 buckets use the same per-bucket credentials file as the cache.
     /// A miss or network failure falls back to upstream; a bad digest is fatal.
     Toolchain {
-        /// Windows SDK and CRT (Linux). To mirror the assembled directory, set
-        /// CORGI_WINDOWS_SDK_ARCHIVE to <directory basename>:<sha256> of a
-        /// tar archive containing crt/ and sdk/ at its root.
+        /// Windows SDK and CRT (Linux). Corgi pins the assembled archive.
+        /// For custom packaging, CORGI_WINDOWS_SDK_ARCHIVE overrides the pin
+        /// for a matching <directory basename>:<sha256> (tar with crt/ and sdk/).
         #[arg(long, group = "component")]
         windows_sdk: bool,
         /// macOS SDK, including SDKSettings.json

@@ -20,11 +20,8 @@ record() {
   echo "$prefix$digest" > "$out/$receipt"
 }
 
-# Unlike single upstream archives, xwin assembles a tree from many packages.
-# Normalize tar metadata so reruns can reuse the same content-addressed object.
 sdk=$(XWIN_HTTP_RETRY=3 "$corgi" toolchain --windows-sdk)
-tar --sort=name --mtime=@0 --numeric-owner --owner=0 --group=0 \
-  --zstd -cf "$work/windows.tar.zst" -C "$sdk" crt sdk
+bash "$(dirname "$0")/package-windows-sdk.sh" "$sdk" "$work/windows.tar.zst"
 record "$work/windows.tar.zst" windows-sdk.pin "${sdk##*/}:"
 
 # Corgi pins the original bytes, not a repacked tree. Preserve curl's actual

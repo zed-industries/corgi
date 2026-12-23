@@ -3470,7 +3470,7 @@ pub(crate) fn download_pinned(
     archive: &Path,
     mirrors: impl Iterator<Item = String>,
 ) -> Result<()> {
-    if crate::remote::fetch_toolchain_archive(sha256, archive)? {
+    if crate::remote::fetch_toolchain_archive(name, sha256, archive)? {
         return Ok(());
     }
     for mirror in mirrors {
@@ -3900,12 +3900,13 @@ fn ensure_windows_sdk(store: &Store, host: &str) -> Result<PathBuf> {
     let work = store.tmp_path("windows-sdk");
     let _cleanup = compiler_race::Staging(vec![work.clone()]);
     fs::create_dir(&work)?;
-    // xwin assembles many upstream packages. Bind the separately trusted
-    // archive pin to this exact SDK/CRT pair before consulting the mirror.
+    // Older consumers may still supply a custom archive for a previous SDK.
     let pin = std::env::var("CORGI_WINDOWS_SDK_ARCHIVE").unwrap_or_default();
     let archive = work.join("archive");
-    let digest = pin.strip_prefix(&format!("{}:", crate::windows::sdk_dir_name()));
-    let staging = if crate::remote::fetch_toolchain_archive(digest.unwrap_or_default(), &archive)? {
+    let digest = pin
+        .strip_prefix(&format!("{}:", crate::windows::sdk_dir_name()))
+        .unwrap_or(crate::windows::SDK_ARCHIVE_SHA256);
+    let staging = if crate::remote::fetch_toolchain_archive("windows-sdk", digest, &archive)? {
         let sdk = work.join("sdk");
         fs::create_dir(&sdk)?;
         unpack_tar_or_zip(&archive, &sdk)?;

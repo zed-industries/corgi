@@ -19,6 +19,9 @@ pub const MANIFEST_VERSION: &str = "17";
 pub const SDK_VERSION: &str = "10.0.26100";
 pub const CRT_VERSION: &str = "14.44.17.14";
 pub const SDK_ARCHES: &str = "x86_64,aarch64";
+// Linux smoke rebuilds this archive from xwin with ci/package-windows-sdk.sh.
+pub const SDK_ARCHIVE_SHA256: &str =
+    "f8e496c8169c4a374cc9dc3b0b43d7964c08f2df048ac1eda9c852d86f5eca80";
 pub const CONFIG_FILE: &str = "windows-driver.json";
 pub const DRIVER_VERSION: &str = "corgi-windows-3";
 
