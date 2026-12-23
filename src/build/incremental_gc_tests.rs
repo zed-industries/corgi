@@ -21,7 +21,7 @@ fn active_incremental_state_survives_collection_without_blocking_other_units() {
 fn compiler_refreshes_an_old_lock_for_legacy_collectors() {
     let fixture = Fixture::new();
     let dir = fixture.entry("unit");
-    let compiler = prepare_incremental_dir(&dir).unwrap();
+    let compiler = lock_execution(&dir.with_extension("lock"), || Ok(())).unwrap();
     assert!(compiler.metadata().unwrap().modified().unwrap() > SystemTime::now() - INCREMENTAL_TTL);
 }
 
@@ -74,8 +74,7 @@ fn collection_preserves_lock_identity_for_preopened_handles() {
     let waiter = open_incremental_lock(&dir).unwrap();
     assert_eq!(clean_trim(&fixture.store, None).unwrap().1, 1);
     assert!(!dir.exists());
-    let compiler = prepare_incremental_dir(&dir).unwrap();
-    assert!(dir.is_dir());
+    let compiler = lock_execution(&dir.with_extension("lock"), || Ok(())).unwrap();
     assert!(matches!(
         waiter.try_lock(),
         Err(fs::TryLockError::WouldBlock)
@@ -114,7 +113,8 @@ impl Fixture {
 
     fn entry(&self, name: &str) -> PathBuf {
         let dir = self.store.root.join("incr").join(name);
-        let lock = prepare_incremental_dir(&dir).unwrap();
+        let lock = lock_execution(&dir.with_extension("lock"), || Ok(())).unwrap();
+        fs::create_dir(&dir).unwrap();
         fs::write(dir.join("session"), b"incremental state").unwrap();
         fs::File::open(&dir)
             .unwrap()

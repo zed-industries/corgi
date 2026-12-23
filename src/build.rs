@@ -63,6 +63,7 @@ fn terminal_color_policy() {
     assert!(!color_enabled(Some("never"), true, Some("xterm-256color")));
 }
 
+pub(crate) mod capacity;
 mod cargo_messages;
 mod compiler_race;
 mod deferred;
@@ -607,12 +608,12 @@ pub struct Ctx {
     no_export: bool,
     /// Effective per-unit incremental mode, shared by identity planning and execution.
     incremental: Vec<bool>,
-    /// GNU-make jobserver: caps machine-wide compiler parallelism at
-    /// `jobs`. rustc gates its LLVM codegen threads on it natively, and
-    /// build scripts inherit it (cc/cmake/make all cooperate) — without
-    /// it, N concurrent rustcs each assume they own every core.
-    jobserver: jobserver::Client,
-    /// Token count of `jobserver`; see `config::jobs`.
+    /// CPU capacity for compilers, build scripts, and tests, at most `jobs`
+    /// units. rustc gates its LLVM codegen threads on the jobserver it is
+    /// given, and build scripts inherit it (cc/cmake/make all cooperate) —
+    /// without it, N concurrent rustcs each assume they own every core.
+    capacity: capacity::Capacity,
+    /// Units of `capacity` this process may hold; see `config::jobs`.
     jobs: usize,
     /// Per-unit identity (16 hex chars): pkg, crate, kind, platform,
     /// effective profile flags, features, dep identities — source-free, so
@@ -1153,6 +1154,19 @@ impl Ctx {
         self.remote
             .as_ref()
             .is_some_and(crate::remote::Cache::can_read)
+    }
+
+    /// The jobserver compilers and build scripts may use directly. Without
+    /// one, they run under `compiler_race::run`, which holds their capacity
+    /// as a job: a remote result may supersede them, or the broker may move
+    /// their spare units to other processes.
+    fn direct_jobserver(&self) -> Option<&jobserver::Client> {
+        match &self.capacity {
+            capacity::Capacity::Process(jobserver) if !self.remote_reads_enabled() => {
+                Some(jobserver)
+            }
+            capacity::Capacity::Process(_) | capacity::Capacity::Shared(_) => None,
+        }
     }
 
     fn check_action_needed(&self, index: usize) -> Result<()> {
@@ -1851,6 +1865,9 @@ struct ActionPlan {
     outputs: Vec<String>,
     main_output: Option<String>,
     declared_environment: Vec<(String, String)>,
+    /// Incremental state: store-managed, scoped per (checkout, crate,
+    /// crate-type, mode, platform, profile) so histories never cross.
+    incremental_dir: Option<PathBuf>,
     cache_policy: CachePolicy,
 }
 
@@ -2365,6 +2382,45 @@ fn compute_action_plans(ctx: &Ctx, export_only: Option<&Path>) -> Result<Vec<Act
                 spec.debug_binary = Some(binary_export_path(ctx, index, binary));
             }
         }
+        let incremental_dir = match &spec {
+            ActionSpec::Compile(spec) if spec.incremental => {
+                let kind_tag = match unit.kind {
+                    Kind::Bin => "bin",
+                    Kind::Lib => "lib",
+                    Kind::Bsc => "bsc",
+                    Kind::Test => "test",
+                    Kind::Bsr | Kind::TestRun => unreachable!("only compiles are incremental"),
+                };
+                let mode_tag = if spec.clippy.is_some() {
+                    "clippy"
+                } else if is_checked(ctx, index) {
+                    "check"
+                } else {
+                    "full"
+                };
+                let identity = sha256_hex(
+                    format!(
+                        "incr\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+                        ctx.workspace_root,
+                        package.name,
+                        spec.crate_name,
+                        spec.crate_type,
+                        kind_tag,
+                        mode_tag,
+                        spec.platform,
+                        ctx.profile_name,
+                        // The unit identity separates same-name units (a lib
+                        // compiled for the target and again as a host-side
+                        // dependency of a proc-macro): each needs its own state
+                        // and, above all, its own pinned output directory.
+                        ctx.idents[index]
+                    )
+                    .as_bytes(),
+                );
+                Some(ctx.store.root.join("incr").join(&identity[..16]))
+            }
+            _ => None,
+        };
         let candidate = action_spec_with_producer_keys(ctx, index, &spec, |producer| {
             let producer = plans[producer].get()?;
             Some((
@@ -2381,6 +2437,7 @@ fn compute_action_plans(ctx: &Ctx, export_only: Option<&Path>) -> Result<Vec<Act
             outputs,
             main_output,
             declared_environment,
+            incremental_dir,
             cache_policy: if !matches!(unit.kind, Kind::TestRun) {
                 CachePolicy::Use
             } else if !ctx.test_options.canonical() {
@@ -4810,17 +4867,25 @@ fn open_incremental_lock(dir: &Path) -> Result<fs::File> {
         .with_context(|| format!("opening incremental lock for {}", dir.display()))
 }
 
-fn prepare_incremental_dir(dir: &Path) -> Result<fs::File> {
-    fs::create_dir_all(dir.parent().expect("incremental directory has a parent"))?;
+/// Take the lock that serializes a unit's execution between Corgi processes.
+/// Waiting stops as soon as `check_needed` reports that the work is obsolete.
+fn lock_execution(path: &Path, check_needed: impl Fn() -> Result<()>) -> Result<fs::File> {
+    fs::create_dir_all(path.parent().context("execution lock has no parent")?)?;
     // Older collectors unlink stale lockfiles without locking. Keep refreshing
-    // the empty file's mtime on compiler opens without replacing its inode.
-    let lock = fs::File::create(dir.with_extension("lock"))
-        .with_context(|| format!("opening incremental lock for {}", dir.display()))?;
-    lock.lock()
-        .with_context(|| format!("locking incremental state {}", dir.display()))?;
-    // Collection may have retired the directory while we waited for its lock.
-    fs::create_dir_all(dir)?;
-    Ok(lock)
+    // the empty file's mtime on every open without replacing its inode.
+    let lock = fs::File::create(path)
+        .with_context(|| format!("opening execution lock {}", path.display()))?;
+    loop {
+        check_needed()?;
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("taking execution lock {}", path.display()))
+            }
+        }
+    }
 }
 
 fn read_dir_paths(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -7386,7 +7451,7 @@ fn build_inner(
         timings,
         no_export,
         incremental,
-        jobserver: jobserver::Client::new(jobs).context("creating jobserver")?,
+        capacity: capacity::Capacity::new(jobs)?,
         jobs,
         idents,
         action_plans: Vec::new(),
@@ -7609,7 +7674,12 @@ fn build_inner(
                             })
                             .start_ns;
                     });
-                    run_opaque_tests(&opaque_test_executables, &exec_args, test_timeout)?;
+                    run_opaque_tests(
+                        &ctx.capacity,
+                        &opaque_test_executables,
+                        &exec_args,
+                        test_timeout,
+                    )?;
                     finish_report_stage(&recorder, "test", test_stage_start);
                 }
             }
@@ -8661,10 +8731,12 @@ impl Ctx {
             .context("build script OUT_DIR archive missing")?;
         let parent = self.store.root.join("outdirs").join(key);
         let sentinel = parent.join(".ok");
-        if fs::read_to_string(&sentinel)
-            .ok()
-            .is_some_and(|contents| contents.trim() == archive.hash)
-        {
+        let restored = || {
+            fs::read_to_string(&sentinel)
+                .ok()
+                .is_some_and(|contents| contents.trim() == archive.hash)
+        };
+        if restored() {
             Store::touch_used(&sentinel);
             return Ok(());
         }
@@ -8673,22 +8745,8 @@ impl Ctx {
         let lock = fs::File::create(&lock_path)?;
         lock.lock()
             .with_context(|| format!("locking OUT_DIR for action {key}"))?;
-        self.restore_out_dir_locked(key, archive)
-    }
-
-    /// Restore an OUT_DIR while its per-action lock is already held.
-    ///
-    /// Build-script execution performs the second cache lookup while holding
-    /// this same lock, so keeping lock acquisition out of this helper avoids a
-    /// self-deadlock when a concurrent winner published an archive but its
-    /// local materialization was removed.
-    fn restore_out_dir_locked(&self, key: &str, archive: &OutDirArchive) -> Result<()> {
-        let parent = self.store.root.join("outdirs").join(key);
-        let sentinel = parent.join(".ok");
-        if fs::read_to_string(&sentinel)
-            .ok()
-            .is_some_and(|contents| contents.trim() == archive.hash)
-        {
+        // Another Corgi may have restored it while we waited.
+        if restored() {
             Store::touch_used(&sentinel);
             return Ok(());
         }
@@ -8980,6 +9038,7 @@ fn run_benchmarks(benchmarks: &[BenchmarkExecutable], exec_args: &[String]) -> R
 }
 
 fn run_opaque_tests(
+    capacity: &capacity::Capacity,
     executables: &[BenchmarkExecutable],
     exec_args: &[String],
     timeout: Option<Duration>,
@@ -8991,9 +9050,12 @@ fn run_opaque_tests(
             .current_dir(&executable.cwd)
             .envs(executable.binary_environment.iter().cloned());
         command.args(exec_args);
-        let mut child = spawn_retrying_busy(&mut command)
+        let mut job = capacity.job(capacity::Kind::Test, || Ok(()))?;
+        let mut child = job
+            .spawn(&mut command)
             .with_context(|| format!("running test {}", executable.name))?;
         let (status, killed) = wait_for_test(&mut child, timeout)?;
+        drop(job);
         if killed {
             bail!(
                 "test {} timed out after {:.3}s",
@@ -9096,7 +9158,8 @@ fn run_test_action(
     let started = Instant::now();
     let outcomes = execution.run(
         &harness,
-        || ctx.jobserver.acquire().context("acquiring test job token"),
+        || ctx.capacity.job(capacity::Kind::Test, || Ok(())),
+        capacity::Job::spawn,
         &mut report.discovery_ns,
     );
     report.duration_ns = (started.elapsed().as_nanos() as u64).saturating_sub(report.discovery_ns);
@@ -9272,6 +9335,7 @@ mod test_runner_tests {
             &["--ignored".to_string()],
             Some(Duration::from_millis(50)),
             captures.path(),
+            |command| command.spawn(),
         )
         .unwrap();
 
@@ -9290,6 +9354,7 @@ mod test_runner_tests {
             &["--ignored".to_string()],
             None,
             captures.path(),
+            |command| command.spawn(),
         )
         .unwrap();
 
@@ -9870,18 +9935,6 @@ fn materialize_cached_unit(
         };
     });
     Ok(unit_result)
-}
-
-fn lookup_cached_unit(
-    ctx: &Ctx,
-    index: usize,
-    action: Arc<ResolvedAction>,
-    probe: &str,
-) -> Result<Option<UnitResult>> {
-    let Some((unit_result, compile)) = load_cached_unit(ctx, index, action)? else {
-        return Ok(None);
-    };
-    materialize_cached_unit(ctx, index, unit_result, compile, probe).map(Some)
 }
 
 fn requested_units(ctx: &Ctx) -> Vec<usize> {
@@ -11042,6 +11095,31 @@ fn run_unit(
         ))
     })?
     .context("producer action missing when unit became ready")?;
+    // Units that execute in a fixed directory run in one Corgi at a time. The
+    // lock covers the cache lookup, execution and publication, so whoever held
+    // it before us has either published a result we can use or failed.
+    let lock_path = match &execution_spec {
+        ActionSpec::Compile(_) => plan
+            .incremental_dir
+            .as_ref()
+            .map(|dir| dir.with_extension("lock")),
+        ActionSpec::BuildScriptRun(_) => {
+            let key = sha256_hex(&serde_json::to_vec(&execution_spec)?);
+            Some(ctx.store.root.join("outdirs").join(format!("{key}.lock")))
+        }
+        ActionSpec::TestRun(_) => None,
+    };
+    let _execution_lock = lock_path
+        .map(|path| {
+            lock_execution(&path, || {
+                ctx.check_action_needed(idx)?;
+                if let Some(race) = race {
+                    race.check()?;
+                }
+                Ok(())
+            })
+        })
+        .transpose()?;
     let candidate = candidate_action(ctx, idx, execution_spec.clone())?;
     if matches!(plan.cache_policy, CachePolicy::Refresh) {
         invalidate_cached_unit(
@@ -11259,7 +11337,7 @@ fn run_rustc_streaming(
         }
         Ok(())
     };
-    let success = if ctx.remote_reads_enabled() {
+    let success = if ctx.direct_jobserver().is_none() {
         fs::File::create(stderr_path)?;
         let mut reader = std::io::BufReader::new(fs::File::open(stderr_path)?);
         let mut partial = Vec::new();
@@ -11276,7 +11354,7 @@ fn run_rustc_streaming(
         cmd.stdout(Stdio::null());
         let (success, _) = compiler_race::run(
             cmd,
-            &ctx.jobserver,
+            &ctx.capacity,
             || {
                 ctx.check_action_needed(uidx)?;
                 if let Some(race) = race {
@@ -12296,57 +12374,11 @@ fn compile(
     let ef16 = action_extra_filename(ctx, uidx);
     phases.key_ns = t_phase.elapsed().as_nanos() as u64;
 
-    // Incremental state: store-managed, scoped per (checkout, crate,
-    // crate-type, mode, platform, profile) so histories never cross;
-    // flock-guarded for the duration of the compile (rustc tolerates a
-    // stale dir by falling back to a clean session).
-    let mut incr_lock: Option<fs::File> = None;
-    let incr_dir: Option<PathBuf> = if incr_action {
-        let kind_tag = match unit.kind {
-            Kind::Bin => "bin",
-            Kind::Lib => "lib",
-            Kind::Bsc => "bsc",
-            Kind::Bsr => "bsr",
-            Kind::Test => "test",
-            Kind::TestRun => unreachable!("test execution does not compile"),
-        };
-        let mode_tag = if clippy_action {
-            "clippy"
-        } else if self_checked {
-            "check"
-        } else {
-            "full"
-        };
-        let identity = sha256_hex(
-            format!(
-                "incr\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
-                ctx.workspace_root,
-                pkg.name,
-                crate_name,
-                crate_type,
-                kind_tag,
-                mode_tag,
-                unit_platform,
-                ctx.profile_name,
-                // The unit identity separates same-name units (a lib
-                // compiled for the target and again as a host-side
-                // dependency of a proc-macro): each needs its own state
-                // and, above all, its own pinned output directory.
-                ctx.idents[uidx]
-            )
-            .as_bytes(),
-        );
-        let dir = ctx.store.root.join("incr").join(&identity[..16]);
-        let lock = prepare_incremental_dir(&dir)?;
-        incr_lock = Some(lock);
-        Some(dir)
-    } else {
-        None
-    };
+    let incr_dir = &plan.incremental_dir;
     // rustc records --out-dir in its incremental dependency graph. A fresh
-    // path per invocation forces codegen even for unchanged units. The unit
-    // lock covers staging and cleanup, including interrupted previous builds.
-    let stage_root = if let Some(dir) = &incr_dir {
+    // path per invocation forces codegen even for unchanged units. The unit's
+    // execution lock covers staging and cleanup, including interrupted builds.
+    let stage_root = if let Some(dir) = incr_dir {
         let stage = dir.join("out");
         if let Err(error) = fs::remove_dir_all(&stage) {
             if error.kind() != io::ErrorKind::NotFound {
@@ -12364,7 +12396,7 @@ fn compile(
         |directory| stage_root.join(directory),
     );
     fs::create_dir_all(&outdir)?;
-    let scratch = if let Some(d) = &incr_dir {
+    let scratch = if let Some(d) = incr_dir {
         d.join("tmp")
     } else {
         ctx.store.tmp_path("scratch")
@@ -12395,7 +12427,7 @@ fn compile(
         ctx.rustc.as_str()
     };
     let mut writes: Vec<&Path> = vec![&outdir, &scratch];
-    if let Some(d) = &incr_dir {
+    if let Some(d) = incr_dir {
         writes.push(d.as_path());
     }
     let zig_runtime = ctx.zig.as_ref().or_else(|| ctx.toolchain.linux_runtime());
@@ -12539,7 +12571,7 @@ fn compile(
         cmd.arg("--cfg").arg("clippy");
         cmd.env("CLIPPY_CONF_DIR", &ctx.clippy_conf_dir);
     }
-    if let Some(d) = &incr_dir {
+    if let Some(d) = incr_dir {
         cmd.arg(format!("-Cincremental={}", d.display()));
         if spec.incr_info {
             // Debug aid: rustc reports session hard-link counts on stderr.
@@ -12644,15 +12676,12 @@ fn compile(
     // One token per running compiler (its implicit thread); rustc acquires
     // more from the shared pool for extra codegen threads and releases
     // them as codegen units finish.
-    let job_token = if !ctx.remote_reads_enabled() {
-        ctx.jobserver.configure(&mut cmd);
-        Some(
-            ctx.jobserver
-                .acquire()
-                .context("acquiring jobserver token")?,
-        )
-    } else {
-        None
+    let job_token = match ctx.direct_jobserver() {
+        Some(jobserver) => {
+            jobserver.configure(&mut cmd);
+            Some(jobserver.acquire().context("acquiring jobserver token")?)
+        }
+        None => None,
     };
     let dep_file = outdir.join(format!("{crate_name}-{ef16}.d"));
     let finalize_action = || {
@@ -12682,11 +12711,11 @@ fn compile(
             race,
             &scratch.join("compiler.stderr"),
         )?
-    } else if ctx.remote_reads_enabled() {
+    } else if ctx.direct_jobserver().is_none() {
         cmd.stdout(Stdio::null());
         let (success, stderr) = compiler_race::run(
             &mut cmd,
-            &ctx.jobserver,
+            &ctx.capacity,
             || {
                 ctx.check_action_needed(uidx)?;
                 if let Some(race) = race {
@@ -12798,11 +12827,6 @@ location-free — resolve paths at runtime instead of baking them in at build ti
     if outdir != stage_root || plan.cache_policy.export_directory().is_none() {
         fs::remove_dir_all(&stage_root).context("removing compiler staging directory")?;
     }
-    // Cleanup must finish before another compiler can reuse the shared incremental scratch.
-    drop(_staging);
-    // rustc is done with the session state, so another action of this unit
-    // may take it over.
-    incr_lock.take();
 
     let t_finish = Instant::now();
     if let Some(expected_hash) = streamed_rmeta_hash {
@@ -13157,45 +13181,10 @@ fn run_build_script(
     // embeds -- literally or derived (cc names objects by a hash of their
     // input path, which no byte-patch can rewrite) -- is the canonical
     // location on every machine. Atomicity comes from a sentinel written
-    // last; mutual exclusion from flock, which the kernel releases on any
-    // process death. The lock is per-action: it is only ever contended by a
-    // concurrent build doing this exact work, and the loser wakes to a
-    // finished sentinel.
+    // last; mutual exclusion from the unit's execution lock.
     let final_parent = ctx.store.root.join("outdirs").join(&key);
-    fs::create_dir_all(ctx.store.root.join("outdirs"))?;
-    let lock_file = fs::File::create(ctx.store.root.join("outdirs").join(format!("{key}.lock")))?;
-    loop {
-        ctx.check_action_needed(uidx)?;
-        if let Some(race) = race {
-            race.check()?;
-        }
-        match lock_file.try_lock() {
-            Ok(()) => break,
-            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
-            Err(error) => {
-                return Err(error).with_context(|| format!("locking OUT_DIR for {}", pkg.name))
-            }
-        }
-    }
-    // While we waited: a concurrent winner may have finished the work. This
-    // lock is also the restoration lock, so restore without trying to acquire
-    // it recursively.
-    if let Some(result) = lookup_cached_unit(ctx, uidx, action.clone(), "found_after_wait")? {
-        if let Some(race) = race {
-            race.commit_local()?;
-        }
-        ctx.restore_out_dir_locked(
-            &key,
-            result
-                .res
-                .out_dir
-                .as_ref()
-                .context("cached build script OUT_DIR archive missing")?,
-        )?;
-        return Ok(result);
-    }
     if final_parent.exists() {
-        // No sentinel (the cache probe above would have hit): crash leftover.
+        // No action record (the cache probe would have hit): crash leftover.
         fs::remove_dir_all(&final_parent).context("clearing partial OUT_DIR")?;
     }
     let stage_out = final_parent.join("out");
@@ -13263,12 +13252,23 @@ fn run_build_script(
         status!("Exec", "{cmd:?}");
     }
     let execution_started = Instant::now();
-    let (success, stdout, stderr) = if ctx.remote_reads_enabled() {
+    let (success, stdout, stderr) = if let Some(jobserver) = ctx.direct_jobserver() {
+        jobserver.configure(&mut cmd);
+        let _job_token = jobserver.acquire().context("acquiring jobserver token")?;
+        let out = cmd
+            .output()
+            .with_context(|| format!("running build script for {}", pkg.name))?;
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    } else {
         let stdout_path = scratch.join("build-script.stdout");
         cmd.stdout(fs::File::create(&stdout_path)?);
         let (success, stderr) = compiler_race::run(
             &mut cmd,
-            &ctx.jobserver,
+            &ctx.capacity,
             || {
                 ctx.check_action_needed(uidx)?;
                 if let Some(race) = race {
@@ -13282,20 +13282,6 @@ fn run_build_script(
             success,
             String::from_utf8_lossy(&fs::read(stdout_path)?).into_owned(),
             stderr,
-        )
-    } else {
-        ctx.jobserver.configure(&mut cmd);
-        let _job_token = ctx
-            .jobserver
-            .acquire()
-            .context("acquiring jobserver token")?;
-        let out = cmd
-            .output()
-            .with_context(|| format!("running build script for {}", pkg.name))?;
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
     phases.rustc_ns = execution_started.elapsed().as_nanos() as u64;

@@ -107,12 +107,14 @@ pub struct TestOutcome {
     pub elapsed: Duration,
 }
 
+/// Run one test in the process that `spawn` starts for its command.
 pub fn run_test_case(
     harness: &TestHarness,
     name: &str,
     exec_args: &[String],
     timeout: Option<Duration>,
     capture_directory: &Path,
+    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
 ) -> Result<TestOutcome> {
     let started = Instant::now();
     let mut command = harness.command();
@@ -125,8 +127,8 @@ pub fn run_test_case(
     command
         .stdout(Stdio::from(stdout.reopen()?))
         .stderr(Stdio::from(stderr.reopen()?));
-    let mut child = spawn_retrying_busy(&mut command)
-        .with_context(|| format!("running {} {name}", harness.name))?;
+    let mut child =
+        spawn(&mut command).with_context(|| format!("running {} {name}", harness.name))?;
     let (status, killed) = wait_for_test(&mut child, timeout)?;
     let elapsed = started.elapsed();
     let success = status.success() && !killed;
@@ -160,10 +162,13 @@ pub struct Execution<'a> {
 }
 
 impl Execution<'_> {
+    /// Run the harness's selected tests. Each holds what `acquire` returns,
+    /// which `spawn` starts its process with, until it ends.
     pub fn run<T>(
         &self,
         harness: &TestHarness,
         acquire: impl Fn() -> Result<T> + Sync,
+        spawn: impl Fn(&mut T, &mut Command) -> io::Result<Child> + Sync,
         discovery_ns: &mut u64,
     ) -> Result<Vec<TestOutcome>> {
         let start = Instant::now();
@@ -188,8 +193,15 @@ impl Execution<'_> {
                     let Some(name) = queue.lock().unwrap().next() else {
                         break;
                     };
-                    let result = acquire().and_then(|_token| {
-                        run_test_case(harness, &name, self.arguments, self.timeout, self.captures)
+                    let result = acquire().and_then(|mut token| {
+                        run_test_case(
+                            harness,
+                            &name,
+                            self.arguments,
+                            self.timeout,
+                            self.captures,
+                            |command| spawn(&mut token, command),
+                        )
                     });
                     if self.verbose {
                         if let Ok(outcome) = &result {

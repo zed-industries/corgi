@@ -5,7 +5,10 @@
 //! publishing metadata, so a remote winner can supersede them only before any
 //! consumer observes their `.rmeta`.
 
-use super::remote_cache::Record;
+use super::{
+    capacity::{Capacity, Kind},
+    remote_cache::Record,
+};
 use crate::report::RemoteDownload;
 use anyhow::{Context, Result};
 use std::{fs, path::Path, process::Command, sync::Mutex, time::Duration};
@@ -108,111 +111,13 @@ impl Drop for Staging {
     }
 }
 
-/// A helper owns any blocking read: `available` is only a hint, and another
-/// compiler (or the child itself) can take the token before we do.
-struct TokenRequest {
-    helper: jobserver::HelperThread,
-    receiver: std::sync::mpsc::Receiver<std::io::Result<jobserver::Acquired>>,
-    pending: bool,
-}
-
-impl TokenRequest {
-    fn new(server: &jobserver::Client) -> Result<Self> {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let helper = server.clone().into_helper_thread(move |permit| {
-            let _ = sender.send(permit);
-        })?;
-        Ok(Self {
-            helper,
-            receiver,
-            pending: false,
-        })
-    }
-
-    fn request(&mut self) {
-        if !self.pending {
-            self.helper.request_token();
-            self.pending = true;
-        }
-    }
-
-    fn take(&mut self, timeout: Duration) -> Result<Option<jobserver::Acquired>> {
-        if !self.pending {
-            return Ok(None);
-        }
-        match self.receiver.recv_timeout(timeout) {
-            Ok(permit) => {
-                self.pending = false;
-                Ok(Some(permit?))
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
-            Err(error) => Err(error).context("acquiring compiler capacity"),
-        }
-    }
-}
-
-/// A killed compiler can't return jobserver tokens. Back every extra token
-/// in its private pipe with a global permit owned here until the child is
-/// reaped or we successfully take the token back out of the pipe.
-struct CodegenLoans {
-    private: jobserver::Client,
-    permits: Vec<jobserver::Acquired>,
-    reclaim: TokenRequest,
-}
-
-impl CodegenLoans {
-    fn new() -> Result<Self> {
-        let private = jobserver::Client::new(0)?;
-        Ok(Self {
-            reclaim: TokenRequest::new(&private)?,
-            private,
-            permits: Vec::new(),
-        })
-    }
-
-    fn rebalance(&mut self, global: &jobserver::Client, borrow: &mut TokenRequest) -> Result<()> {
-        if let Some(token) = self.reclaim.take(Duration::ZERO)? {
-            token.drop_without_releasing();
-            self.permits
-                .pop()
-                .context("unbacked private jobserver token")?;
-        }
-        // Offer one spare at a time. A busy compiler can consume it and ask
-        // for more, but a single-threaded compile cannot drain the jobserver.
-        let idle = self.private.available()?;
-        let spare = global.available()?;
-        if let Some(permit) = borrow.take(Duration::ZERO)? {
-            if idle == 0 {
-                self.private.release_raw()?;
-                self.permits.push(permit);
-                return Ok(());
-            }
-        }
-        if idle == 0 && spare > 0 {
-            borrow.request();
-        } else if !self.permits.is_empty() && (idle > 1 || (idle == 1 && spare == 0)) {
-            self.reclaim.request();
-        }
-        Ok(())
-    }
-}
-
 pub(super) fn run(
     command: &mut Command,
-    jobserver: &jobserver::Client,
+    capacity: &Capacity,
     mut check_cancelled: impl FnMut() -> Result<()>,
     stderr_path: &Path,
 ) -> Result<(bool, String)> {
-    let mut borrow = TokenRequest::new(jobserver)?;
-    borrow.request();
-    let _implicit = loop {
-        check_cancelled()?;
-        if let Some(permit) = borrow.take(Duration::from_millis(10))? {
-            break permit;
-        }
-    };
-    let mut loans = CodegenLoans::new()?;
-    loans.private.configure(command);
+    let mut job = capacity.job(Kind::Compile, &mut check_cancelled)?;
     check_cancelled()?;
     // File-backed stderr avoids a pipe reader keeping cancellation blocked.
     command.stderr(fs::File::create(stderr_path)?);
@@ -221,13 +126,15 @@ pub(super) fn run(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command.spawn().context("spawning cancellable compiler")?;
+    let mut child = job
+        .spawn(command)
+        .context("spawning cancellable compiler")?;
     let result: Result<bool> = (|| loop {
         check_cancelled()?;
         if let Some(status) = child.try_wait()? {
             return Ok(status.success());
         }
-        loans.rebalance(jobserver, &mut borrow)?;
+        job.rebalance()?;
         std::thread::sleep(Duration::from_millis(10));
     })();
     if result.is_err() {
@@ -262,6 +169,7 @@ pub(super) fn run(
         child.kill().context(TeardownFailed)?;
         child.wait().context(TeardownFailed)?;
     }
+    drop(job);
     let success = result?;
     Ok((
         success,
@@ -272,6 +180,7 @@ pub(super) fn run(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::build::capacity::TokenRequest;
     use std::time::Instant;
 
     #[test]
@@ -305,7 +214,7 @@ while not (root / "finish").exists():
         let start = Instant::now();
         let (success, stderr) = run(
             &mut command,
-            &global,
+            &Capacity::Process(global.clone()),
             || {
                 anyhow::ensure!(start.elapsed() < Duration::from_secs(5), "token stalled");
                 if directory.join("started").exists() {
@@ -336,6 +245,7 @@ while not (root / "finish").exists():
         let _cleanup = Staging(vec![directory.clone()]);
         let marker = directory.join("child");
         let jobserver = jobserver::Client::new(3).unwrap();
+        let capacity = Capacity::Process(jobserver.clone());
         let mut command = Command::new("python3");
         command
             .arg("-c")
@@ -355,7 +265,7 @@ time.sleep(60)
         let start = Instant::now();
         let error = run(
             &mut command,
-            &jobserver,
+            &capacity,
             || {
                 anyhow::ensure!(
                     start.elapsed() < Duration::from_secs(5),
@@ -398,7 +308,7 @@ time.sleep(60)
             .arg(&marker);
         let error = run(
             &mut command,
-            &jobserver,
+            &capacity,
             || {
                 if !stderr.exists() {
                     return Ok(());
