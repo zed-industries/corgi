@@ -148,6 +148,9 @@ pub enum Command {
     /// Format sources with the pinned toolchain
     Fmt(FmtArgs),
 
+    /// Install the project's Rust toolchain if needed and print its absolute directory
+    Toolchain,
+
     /// Fetch dependencies into the shared cache
     Fetch {
         /// Fetch only the pinned Windows SDK and CRT into the store (Linux; no project required)

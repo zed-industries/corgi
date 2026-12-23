@@ -689,6 +689,16 @@ fn fetch_prepares_standard_library_sources_for_an_offline_build_std_check() {
     )
     .unwrap();
 
+    let output = invoke_corgi_with_store(&workspace, "toolchain", [], &store);
+    assert_success(&output, "corgi toolchain");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let root = Path::new(stdout.trim_end());
+    assert!(root.is_absolute());
+    assert!(root.join("bin").join(executable_name("cargo")).is_file());
+    assert!(root.join("bin").join(executable_name("rustc")).is_file());
+    assert!(root.join("lib/rustlib/src/rust/library").is_dir());
+    assert!(!workspace.join("Cargo.lock").exists());
+
     let fetch = invoke_corgi_with_store(&workspace, "fetch", [], &store);
     assert_success(&fetch, "corgi fetch");
     let check = invoke_corgi_offline(

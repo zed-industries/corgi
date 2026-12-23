@@ -2954,6 +2954,23 @@ impl CargoProject {
     fn build_std(&self) -> bool {
         !self.cargo_config.build_std.is_empty()
     }
+
+    fn host_toolchain(
+        &self,
+        store: &Store,
+        dir: &Path,
+        platform: HostPlatform,
+    ) -> Result<SelectedToolchain> {
+        select_toolchain(
+            store,
+            platform,
+            dir,
+            &platform.triple(),
+            None,
+            self.build_std(),
+            &self.cargo_config.env,
+        )
+    }
 }
 
 fn read_corgi_toml(dir: &Path) -> Result<Option<CorgiToml>> {
@@ -5994,6 +6011,16 @@ pub fn fmt(
     Ok(())
 }
 
+/// Resolve Rust for external tools without fetching project dependencies or native tools.
+pub fn toolchain(store: &Store, dir: &Path) -> Result<PathBuf> {
+    let dir =
+        dunce::canonicalize(dir).with_context(|| format!("bad directory {}", dir.display()))?;
+    let project = CargoProject::discover(&dir)?;
+    Ok(project
+        .host_toolchain(store, &dir, HostPlatform::current()?)?
+        .rust_toolchain)
+}
+
 /// Download everything a host build of the project needs, so the build itself
 /// can run without network access: the pinned toolchains, the project's
 /// declared tools, and every Cargo dependency (including the standard
@@ -6004,18 +6031,9 @@ pub fn fetch(store: Store, dir: &Path) -> Result<()> {
     let project = CargoProject::discover(&dir)?;
     let host_platform = HostPlatform::current()?;
     let host = host_platform.triple();
-    let build_std = project.build_std();
-    let toolchain = select_toolchain(
-        &store,
-        host_platform,
-        &dir,
-        &host,
-        None,
-        build_std,
-        &project.cargo_config.env,
-    )?;
+    let toolchain = project.host_toolchain(&store, &dir, host_platform)?;
     // Fetch has no target argument. Keep offline Wasm build-std probes usable.
-    if build_std && toolchain.source == ToolchainSource::Managed {
+    if project.build_std() && toolchain.source == ToolchainSource::Managed {
         ensure_target_std(&store, &toolchain.channel, WASM_TARGET)?;
     }
     if (toolchain.source, host_platform) == (ToolchainSource::Managed, HostPlatform::Darwin) {
