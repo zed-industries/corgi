@@ -1588,6 +1588,20 @@ enum Lto {
     Run(&'static str),
 }
 
+fn rlib_dependencies<'a>(
+    units: &'a [Unit],
+    check_mode: &'a [bool],
+    index: usize,
+) -> impl Iterator<Item = usize> + 'a {
+    units[index].deps.iter().filter_map(move |dep| {
+        (matches!(dep.role, DependencyRole::Extern(_))
+            && units[dep.unit].host == units[index].host
+            && !check_mode[dep.unit]
+            && unit_pipelined(&units[dep.unit]))
+        .then_some(dep.unit)
+    })
+}
+
 /// Each link determines what its entire rlib closure needs. In particular a
 /// native build can share a library between an LTO binary and a host tool.
 fn plan_lto(units: &[Unit], check_mode: &[bool], cross_compiling: bool) -> Vec<Lto> {
@@ -1616,26 +1630,16 @@ fn plan_lto(units: &[Unit], check_mode: &[bool], cross_compiling: bool) -> Vec<L
             Lto::Run(_) => Lto::Bitcode,
             library => library,
         };
-        for dep in &units[index].deps {
-            if !matches!(dep.role, DependencyRole::Extern(_)) {
-                continue;
-            }
-            let dep_unit = &units[dep.unit];
-            if dep_unit.host != units[index].host
-                || check_mode[dep.unit]
-                || !unit_pipelined(dep_unit)
-            {
-                continue;
-            }
-            let merged = match plans[dep.unit] {
+        for dep in rlib_dependencies(units, check_mode, index) {
+            let merged = match plans[dep] {
                 None => required,
                 Some(previous) if previous == required || previous == Lto::ObjectsAndBitcode => {
                     continue
                 }
                 Some(_) => Lto::ObjectsAndBitcode,
             };
-            plans[dep.unit] = Some(merged);
-            stack.push(dep.unit);
+            plans[dep] = Some(merged);
+            stack.push(dep);
         }
     }
     plans

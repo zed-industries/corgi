@@ -1559,6 +1559,127 @@ fn rejects_incompatible_remote_intermediate_and_rebuilds_locally() {
 }
 
 #[test]
+fn archive_conflict_preserves_metadata_consumers_but_blocks_transitive_links() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new("remote-archive-conflict");
+    let manifest = fs::read_to_string(fixture.workspace.join("Cargo.toml")).unwrap();
+    fixture.write(
+        "Cargo.toml",
+        &manifest.replace(
+            "dependency = { path = \"dependency\" }",
+            "middle = { path = \"middle\" }",
+        ),
+    );
+    fixture.write(
+        "middle/Cargo.toml",
+        "[package]\nname = \"middle\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [dependencies]\ndependency = { path = \"../dependency\" }\n",
+    );
+    fixture.write(
+        "dependency/Cargo.toml",
+        "[package]\nname = \"dependency\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [dependencies]\ncompiler_gate = { path = \"../compiler-gate\" }\n",
+    );
+    fixture.write(
+        "dependency/src/lib.rs",
+        &format!(
+            "compiler_gate::wait!({:?});\npub fn value() -> u32 {{ 42 }}\n",
+            fixture.release_path()
+        ),
+    );
+    fixture.write(
+        "middle/src/lib.rs",
+        "pub fn value() -> u32 { dependency::value() }\n",
+    );
+    fixture.write(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", middle::value()); }\n",
+    );
+    let pending = fixture.directory.path.join("pending.json");
+    let path = pending.to_str().unwrap();
+    fixture.run(&["build", "--pending-uploads", path]);
+    fixture.run(&["cache", "upload", path]);
+    let (key, mut winner) = fixture
+        .remote
+        .record(|r| r["spec"]["target"]["name"] == "dependency");
+    assert_eq!(winner["spec"]["incremental"], true);
+    fixture
+        .remote
+        .record(|r| r["spec"]["target"]["name"] == "app");
+    // Change only the first ar member's timestamp so the winning archive
+    // has a different digest but remains linkable on a fresh builder.
+    let archive = winner["result"]["outputs"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|o| o["name"].as_str().unwrap().ends_with(".rlib"))
+        .unwrap();
+    let old = archive["hash"].clone();
+    let blob_path = format!("corgi/v4/blobs/{}", old.as_str().unwrap());
+    let compressed = fixture
+        .remote
+        .objects
+        .lock()
+        .unwrap()
+        .bytes
+        .remove(&blob_path)
+        .unwrap();
+    let mut bytes = zstd::decode_all(compressed.as_slice()).unwrap();
+    assert!(bytes.starts_with(b"!<arch>\n"));
+    bytes[24..36].copy_from_slice(b"1234567890  ");
+    let hash: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    archive["hash"] = Value::String(hash.clone());
+    fixture.remote.objects.lock().unwrap().bytes.insert(
+        format!("corgi/v4/blobs/{hash}"),
+        zstd::encode_all(bytes.as_slice(), 1).unwrap(),
+    );
+    let blobs = winner["blobs"].as_array_mut().unwrap();
+    *blobs.iter_mut().find(|b| **b == old).unwrap() = Value::String(hash);
+    blobs.sort_by_key(|b| b.as_str().unwrap().to_owned());
+    fixture.remote.retain_record(&key, &winner);
+    fixture
+        .remote
+        .objects
+        .lock()
+        .unwrap()
+        .bytes
+        .insert(key, serde_json::to_vec(&winner).unwrap());
+
+    fixture.run(&["cache", "upload", path]);
+    fixture
+        .remote
+        .record(|r| r["spec"]["target"]["name"] == "middle");
+    assert!(!fixture
+        .remote
+        .objects
+        .lock()
+        .unwrap()
+        .bytes
+        .iter()
+        .any(|(path, bytes)| {
+            path.contains("/actions/")
+                && serde_json::from_slice::<Value>(bytes).unwrap()["spec"]["target"]["name"]
+                    == "app"
+        }));
+
+    fixture.clear_results();
+    fs::remove_file(fixture.release_path()).unwrap();
+    fixture.run(&["build"]);
+    let report = fixture.report();
+    for name in ["dependency", "middle"] {
+        assert_eq!(
+            report_unit(&report, name, "compile")["cache"]["probe"],
+            "remote"
+        );
+    }
+    fixture.assert_binary_output("42\n");
+}
+
+#[test]
 fn conflicting_remote_producer_suppresses_dependent_publication() {
     let fixture = Fixture::new("remote-conflict-upload");
     let manifest = fs::read_to_string(fixture.workspace.join("Cargo.toml")).unwrap();

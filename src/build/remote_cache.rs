@@ -460,7 +460,30 @@ pub(super) fn prepare_publication(
             }
             return Ok(PreparedPublication::SkippedExecutable);
         }
-        let record = make_record(ctx, index, results, &result.action, result.res.clone());
+        let mut record = make_record(ctx, index, results, &result.action, result.res.clone());
+        // A metadata-only edge can cross an archive conflict. A subsequent
+        // link must still check the archives behind that edge, even when
+        // the intermediate library was already cached.
+        if is_linking(ctx, index) {
+            let mut pending = vec![index];
+            let mut seen = HashSet::new();
+            while let Some(unit) = pending.pop() {
+                for dep in rlib_dependencies(&ctx.units, &ctx.check_mode, unit) {
+                    if seen.insert(dep) {
+                        let archive = results[dep]
+                            .get()
+                            .and_then(|r| r.main.as_ref())
+                            .context("missing link dependency archive")?;
+                        record
+                            .dep_remote_keys
+                            .push((ctx.remote_keys[dep].clone(), archive.hash.clone()));
+                        pending.push(dep);
+                    }
+                }
+            }
+            record.dep_remote_keys.sort();
+            record.dep_remote_keys.dedup();
+        }
         validate(ctx, index, &record)?;
         Ok(PreparedPublication::Publish(Box::new(PublishEntry {
             label: label.clone(),
@@ -481,6 +504,26 @@ fn record_artifact_matches(existing: &Record, expected_hash: &str) -> bool {
             .out_dir
             .as_ref()
             .is_some_and(|archive| archive.hash == expected_hash)
+}
+
+fn matching_metadata(ours: &Record, existing: &Record) -> Option<String> {
+    if ours.remote_key != existing.remote_key
+        || ours.action_key != existing.action_key
+        || validate_record_structure(existing).is_err()
+    {
+        return None;
+    }
+    let meta = ours
+        .result
+        .outputs
+        .iter()
+        .find(|o| o.name.ends_with(".rmeta"))?;
+    existing
+        .result
+        .outputs
+        .iter()
+        .any(|o| o.name == meta.name && o.hash == meta.hash)
+        .then(|| meta.hash.clone())
 }
 
 fn records_compatible(ours: &Record, existing: &Record) -> bool {
@@ -573,9 +616,8 @@ pub(super) fn publish_entry(
 
 /// Publish action records in dependency order, confirming that every producer
 /// (both within this batch and externally cached in R2) agrees with what its
-/// consumers were compiled against. If a producer already exists in R2 with a
-/// different artifact variant, suppress publishing its dependent closure so
-/// R2 never accumulates an incompatible pair.
+/// consumers were compiled against. A different archive need not disqualify
+/// a consumer of identical metadata from the same action.
 pub(super) fn publish_entries_in_dependency_order(
     cache: &crate::remote::Cache,
     store: &Store,
@@ -664,7 +706,9 @@ pub(super) fn publish_entries_in_dependency_order(
         ready: VecDeque<usize>,
         indeg: Vec<usize>,
         in_flight: usize,
-        conflicted: HashSet<String>,
+        // Conflicting producers don't contribute read-set hints. Only an
+        // exact match on the winner's metadata can cross a conflict.
+        conflicted: HashMap<String, Option<String>>,
         uploaded_count: usize,
         errors: Vec<String>,
     }
@@ -679,7 +723,10 @@ pub(super) fn publish_entries_in_dependency_order(
         ready,
         indeg,
         in_flight: 0,
-        conflicted: initial_conflicts,
+        conflicted: initial_conflicts
+            .into_iter()
+            .map(|key| (key, None))
+            .collect(),
         uploaded_count: 0,
         errors: Vec::new(),
     });
@@ -710,12 +757,16 @@ pub(super) fn publish_entries_in_dependency_order(
                 let entry = &entries[idx];
                 let mut skip_due_to_conflict = {
                     let guard = state.lock().unwrap();
-                    guard.conflicted.contains(&entry.record.remote_key)
+                    guard.conflicted.contains_key(&entry.record.remote_key)
                         || entry
                             .record
                             .dep_remote_keys
                             .iter()
-                            .any(|(dep_key, _)| guard.conflicted.contains(dep_key))
+                            .any(|(dep_key, expected)| {
+                                guard.conflicted.get(dep_key).is_some_and(|metadata| {
+                                    metadata.as_ref() != Some(expected)
+                                })
+                            })
                 };
 
                 if !skip_due_to_conflict && !external_deps[idx].is_empty() {
@@ -728,7 +779,6 @@ pub(super) fn publish_entries_in_dependency_order(
                                         entry.label,
                                         &ext_key[..12.min(ext_key.len())]
                                     );
-                                    state.lock().unwrap().conflicted.insert(ext_key.clone());
                                     skip_due_to_conflict = true;
                                     break;
                                 }
@@ -748,6 +798,7 @@ pub(super) fn publish_entries_in_dependency_order(
                 }
 
                 let mut mark_conflicted = skip_due_to_conflict;
+                let mut shared_metadata = None;
                 let mut error_msg = None;
                 let mut counted = false;
 
@@ -761,9 +812,12 @@ pub(super) fn publish_entries_in_dependency_order(
                                 Ok(existing) if records_compatible(&entry.record, &existing) => {
                                     counted = true;
                                 }
-                                _ => {
+                                other => {
+                                    shared_metadata = other.ok().and_then(|existing| {
+                                        matching_metadata(&entry.record, &existing)
+                                    });
                                     eprintln!(
-                                        "corgi warning: skipping dependents of {} (remote cache holds a different artifact variant)",
+                                        "corgi warning: skipping incompatible dependents of {} (remote cache holds a different artifact variant)",
                                         entry.label
                                     );
                                     mark_conflicted = true;
@@ -786,7 +840,7 @@ pub(super) fn publish_entries_in_dependency_order(
                     guard.errors.push(error);
                 }
                 if mark_conflicted {
-                    guard.conflicted.insert(entry.record.remote_key.clone());
+                    guard.conflicted.insert(entry.record.remote_key.clone(), shared_metadata);
                 }
                 for &dependent in &rdeps[idx] {
                     guard.indeg[dependent] -= 1;
@@ -805,7 +859,7 @@ pub(super) fn publish_entries_in_dependency_order(
         let published = entries
             .iter()
             .map(|entry| entry.record.remote_key.as_str())
-            .filter(|key| !guard.conflicted.contains(*key))
+            .filter(|key| !guard.conflicted.contains_key(*key))
             .collect();
         for snapshot in snapshots {
             if let Err(error) = snapshot.publish(cache, &published, cancel) {
