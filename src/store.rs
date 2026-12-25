@@ -107,6 +107,25 @@ struct DebugManifest {
     objects: Vec<(String, String)>,
 }
 
+/// Store selection and defaults are needed before build planning, even for `clean`.
+#[derive(Default, Deserialize)]
+pub struct ProjectConfig {
+    pub cache: Option<crate::remote::Config>,
+    #[serde(default)]
+    pub store: crate::store_limits::Defaults,
+}
+
+impl ProjectConfig {
+    pub fn read(dir: &Path) -> Result<Self> {
+        let Some(path) = crate::build::find_corgi_toml(dir) else {
+            return Ok(Self::default());
+        };
+        let source =
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        toml::from_str(&source).with_context(|| format!("parsing {}", path.display()))
+    }
+}
+
 pub fn default_root() -> Result<PathBuf> {
     if let Some(root) = std::env::var_os("CORGI_STORE") {
         return Ok(PathBuf::from(root));

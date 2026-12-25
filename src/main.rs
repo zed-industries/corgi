@@ -184,7 +184,8 @@ fn real_main() -> Result<()> {
             return test_runner::run_archive(&dir, archive, results);
         }
     }
-    let configured_cache = remote::configured_cache(&dir)?;
+    let project = store::ProjectConfig::read(&dir)?;
+    let configured_cache = project.cache;
     if let cli::Command::Cache {
         command: cli::CacheCommand::Setup,
     } = command
@@ -241,8 +242,7 @@ fn real_main() -> Result<()> {
             Ok(())
         }
         command => {
-            let store =
-                store::Store::new(store_root)?.with_limits(store_limits::StoreLimits::from_env()?);
+            let store = store::Store::new(store_root)?.with_limits(project.store.limits()?);
             let test_export = match &command {
                 cli::Command::Test(args) => {
                     args.export_tests

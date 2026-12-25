@@ -101,22 +101,6 @@ pub struct Config {
     pub max_executable_bytes: u64,
 }
 
-pub fn configured_cache(dir: &Path) -> Result<Option<Config>> {
-    #[derive(Deserialize)]
-    struct CacheOnly {
-        cache: Option<Config>,
-    }
-
-    let Some(path) = crate::build::find_corgi_toml(dir) else {
-        return Ok(None);
-    };
-    let source =
-        fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let parsed: CacheOnly =
-        toml::from_str(&source).with_context(|| format!("parsing {}", path.display()))?;
-    Ok(parsed.cache)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BlobState {
     InFlight,

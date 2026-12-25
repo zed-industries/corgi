@@ -2874,6 +2874,49 @@ fn corgi_zig_version() -> String {
 }
 
 #[test]
+fn project_free_space_default_respects_machine_overrides() {
+    let directory = TestDirectory::new("project-free-space");
+    let store = directory.path.join("store");
+    let member = directory.path.join("member");
+    fs::create_dir_all(&member).unwrap();
+    let config = directory.path.join("corgi.toml");
+    fs::write(&config, "[store]\nmin-free-space = \"invalid\"\n").unwrap();
+    let artifact = store.join("cache/aa/artifact");
+    fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+    fs::write(&artifact, b"cached").unwrap();
+
+    let mut clean = corgi_command();
+    clean
+        .current_dir(&member)
+        .arg("clean")
+        .env("CORGI_STORE", &store)
+        .env_remove("CORGI_STORE_SNAPSHOT_BUDGET")
+        .env("CORGI_STORE_MIN_FREE_SPACE", "");
+    assert_success(&clean.output().unwrap(), "empty override disables eviction");
+    assert!(artifact.exists());
+    clean.env_remove("CORGI_STORE_MIN_FREE_SPACE");
+    let invalid = clean.output().unwrap();
+    assert_failure(&invalid, "invalid project minimum");
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("corgi.toml [store]"));
+
+    // The real filesystem exceeds this tiny snapshot budget. Only the machine
+    // override fits inside it, and it should still trigger eviction.
+    fs::write(&config, "[store]\nmin-free-space = \"80G\"\n").unwrap();
+    clean
+        .env("CORGI_STORE_MIN_FREE_SPACE", "1")
+        .env("CORGI_STORE_SNAPSHOT_BUDGET", "2");
+    assert_success(&clean.output().unwrap(), "machine minimum wins");
+    assert!(!artifact.exists());
+
+    clean.env_remove("CORGI_STORE_MIN_FREE_SPACE");
+    assert_failure(&clean.output().unwrap(), "project minimum exceeds budget");
+    fs::write(&config, "[store]\nmin-free-space = \"1\"\n").unwrap();
+    fs::write(&artifact, b"cached").unwrap();
+    assert_success(&clean.output().unwrap(), "use project minimum");
+    assert!(!artifact.exists());
+}
+
+#[test]
 fn clean_expires_incremental_state_before_other_cached_data() {
     let directory = TestDirectory::new("clean-retention");
     let store = directory.path.join("store");

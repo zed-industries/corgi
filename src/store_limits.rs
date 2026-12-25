@@ -2,7 +2,7 @@
 //!
 //! `corgi clean` retention is age-based and runs at most once a day, which a
 //! busy CI host can outgrow within hours: every commit relinks large test and
-//! binary executables whose content hashes never repeat. Opt-in environment
+//! binary executables whose content hashes never repeat. Opt-in store
 //! settings apply before and after every build, whatever its outcome, and
 //! during `corgi clean`:
 //!
@@ -12,6 +12,8 @@
 //! - `CORGI_STORE_MIN_FREE_SPACE` (for example `80G`) triggers eviction when
 //!   the store filesystem has less space available to the builder. Eviction
 //!   targets 25% more free space (100 GiB in this example) to avoid thrashing.
+//!   Projects can default this via `[store] min-free-space = "80G"` in
+//!   `corgi.toml`. An explicit environment value wins; an empty one opts out.
 //! - `CORGI_STORE_SNAPSHOT_BUDGET` (for example `200G`) also reserves that
 //!   free space within a snapshot budget shared by the entire filesystem.
 //!   Some runners expand the mount by the amount of data they restore, but
@@ -40,8 +42,14 @@ const SNAPSHOT_BUDGET_VARIABLE: &str = "CORGI_STORE_SNAPSHOT_BUDGET";
 const SIZE_FORMAT: &str =
     "expected a whole number of bytes, optionally followed by K, M, G, or T (e.g. 80G)";
 
-/// Disk limits for one store, read from the environment of the machine that
-/// owns it. The default imposes no limits.
+/// Project defaults for the local store, independent of remote caching.
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Defaults {
+    min_free_space: Option<String>,
+}
+
+/// Disk limits for one store. The default imposes no limits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StoreLimits {
     /// How long an executable too large for the remote cache is kept unused.
@@ -69,41 +77,57 @@ impl FreeSpace {
     }
 }
 
-impl StoreLimits {
-    /// Reads the store's retention and free-space settings.
-    ///
-    /// An unset or empty variable means no limit.
+impl Defaults {
+    /// Applies machine-local overrides to the project's store defaults.
     ///
     /// # Errors
     ///
     /// Returns an error for invalid sizes or a budget without a usable minimum.
-    pub fn from_env() -> Result<StoreLimits> {
-        let minimum = read_variable(MIN_FREE_SPACE_VARIABLE, parse_size)?;
-        let snapshot_budget = read_variable(SNAPSHOT_BUDGET_VARIABLE, parse_size)?;
+    pub fn limits(&self) -> Result<StoreLimits> {
+        let minimum = read_variable(
+            MIN_FREE_SPACE_VARIABLE,
+            self.min_free_space.as_deref(),
+            parse_size,
+        )?;
+        let snapshot_budget = read_variable(SNAPSHOT_BUDGET_VARIABLE, None, parse_size)?;
         if let Some(budget) = snapshot_budget {
             if !minimum.is_some_and(|bytes| bytes > 0 && bytes <= budget) {
                 bail!("{SNAPSHOT_BUDGET_VARIABLE} requires a positive {MIN_FREE_SPACE_VARIABLE} no larger than the budget");
             }
         }
         Ok(StoreLimits {
-            oversized_executable_ttl: read_variable(OVERSIZED_EXECUTABLE_TTL_VARIABLE, |value| {
-                crate::cli::parse_clean_age(value).map_err(anyhow::Error::msg)
-            })?,
+            oversized_executable_ttl: read_variable(
+                OVERSIZED_EXECUTABLE_TTL_VARIABLE,
+                None,
+                |value| crate::cli::parse_clean_age(value).map_err(anyhow::Error::msg),
+            )?,
             free_space: minimum.map(|minimum| FreeSpace {
                 minimum,
                 snapshot_budget,
             }),
         })
     }
+}
 
+impl StoreLimits {
     pub fn is_unlimited(&self) -> bool {
         *self == StoreLimits::default()
     }
 }
 
-fn read_variable<T>(name: &str, parse: impl FnOnce(&str) -> Result<T>) -> Result<Option<T>> {
+fn read_variable<T>(
+    name: &str,
+    default: Option<&str>,
+    parse: impl FnOnce(&str) -> Result<T>,
+) -> Result<Option<T>> {
     let Some(value) = std::env::var_os(name) else {
-        return Ok(None);
+        return default
+            .map(|value| {
+                parse(value).with_context(|| {
+                    format!("invalid corgi.toml [store] default for {name}: {value:?}")
+                })
+            })
+            .transpose();
     };
     let value = value
         .to_str()
