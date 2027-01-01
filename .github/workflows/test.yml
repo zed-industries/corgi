@@ -112,7 +112,7 @@ jobs:
   linux-nix:
     needs: verified
     if: ${{ !cancelled() && !needs.verified.outputs.run }}
-    runs-on: namespace-profile-linux-ex;overrides.cache-tag=corgi-linux-nix
+    runs-on: namespace-profile-delta-25gb;overrides.cache-tag=corgi-linux-nix
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
@@ -126,7 +126,7 @@ jobs:
   linux-integration:
     needs: verified
     if: ${{ !cancelled() && !needs.verified.outputs.run }}
-    runs-on: namespace-profile-linux-ex;overrides.cache-tag=corgi-linux-integration
+    runs-on: namespace-profile-delta-40gb;overrides.cache-tag=corgi-linux-integration
     timeout-minutes: 60
     env:
       CORGI_STORE: /cache/corgi
@@ -157,7 +157,7 @@ jobs:
   linux-smoke:
     needs: verified
     if: ${{ !cancelled() && !needs.verified.outputs.run }}
-    runs-on: namespace-profile-linux-ex;overrides.cache-tag=corgi-linux
+    runs-on: namespace-profile-delta-25gb;overrides.cache-tag=corgi-linux
     timeout-minutes: 20
     env:
       CORGI_STORE: /cache/corgi
