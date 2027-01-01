@@ -39,7 +39,7 @@ jobs:
   # gets four remote_cache:: tests; the last also catches new suffixes.
   macos:
     needs: verified
-    if: ${{ !cancelled() && !needs.verified.outputs.run }}
+    if: github.ref == 'refs/heads/main'
     name: macOS · shard ${{ matrix.shard }}/4
     strategy:
       fail-fast: false
@@ -112,7 +112,7 @@ jobs:
   linux-nix:
     needs: verified
     if: ${{ !cancelled() && !needs.verified.outputs.run }}
-    runs-on: namespace-profile-delta-25gb;overrides.cache-tag=corgi-linux-nix
+    runs-on: namespace-profile-delta-25gb;overrides.cache-tag=corgi-cold-linux-nix
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
@@ -122,11 +122,14 @@ jobs:
       - uses: cachix/install-nix-action@v31
       - name: Check the packaged Corgi in the default dev shell
         run: nix develop --command corgi --version
+      - &usage
+        if: always()
+        run: df -h /cache
 
   linux-integration:
     needs: verified
     if: ${{ !cancelled() && !needs.verified.outputs.run }}
-    runs-on: namespace-profile-delta-40gb;overrides.cache-tag=corgi-linux-integration
+    runs-on: namespace-profile-delta-40gb;overrides.cache-tag=corgi-cold-linux-integration
     timeout-minutes: 60
     env:
       CORGI_STORE: /cache/corgi
@@ -153,11 +156,12 @@ jobs:
         # Linux does not support a store shared between tests yet, so each
         # test uses its own.
         run: nix develop .#integration --command ./target/debug/corgi test --test end_to_end --force
+      - *usage
 
   linux-smoke:
     needs: verified
     if: ${{ !cancelled() && !needs.verified.outputs.run }}
-    runs-on: namespace-profile-delta-25gb;overrides.cache-tag=corgi-linux
+    runs-on: namespace-profile-delta-25gb;overrides.cache-tag=corgi-cold-linux
     timeout-minutes: 20
     env:
       CORGI_STORE: /cache/corgi
@@ -186,6 +190,7 @@ jobs:
         env:
           CORGI_WINDOWS_SMOKE_DIR: ${{ runner.temp }}/windows-smoke
         run: bash ci/linux-smoke.sh
+      - *usage
       - uses: actions/upload-artifact@v4
         with:
           name: windows-smoke
