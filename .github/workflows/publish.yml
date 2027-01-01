@@ -156,7 +156,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     runs-on:
-      - namespace-profile-mac-ex;overrides.cache-tag=corgi-macos
+      - namespace-profile-corgi-mac-25gb;overrides.cache-tag=corgi-macos-25gb
     timeout-minutes: 45
     env:
       CORGI_STORE: /Volumes/cache/corgi
