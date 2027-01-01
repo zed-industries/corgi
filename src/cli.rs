@@ -283,6 +283,9 @@ pub struct BuildArgs {
     pub no_export: bool,
 
     /// Skip caching standalone binaries and test executables, not dependencies or test results.
+    ///
+    /// With --no-incremental, set CORGI_SCRATCH_DIR to an existing directory
+    /// to stage those links and their temporary files outside the store.
     #[arg(long, conflicts_with = "no_export")]
     pub no_cache_binaries: bool,
 

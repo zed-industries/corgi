@@ -7539,9 +7539,26 @@ fn build_inner(
         // a stale manifest from a previous run behind.
         remote_cache::write_publish_manifest(pending_path, &ctx.store, Vec::new(), None)?;
     }
-    let export_only = no_cache_binaries.then(|| ctx.store.tmp_path("export"));
-    let _exports = compiler_race::Staging(export_only.iter().cloned().collect());
-    ctx.action_plans = compute_action_plans(&ctx, export_only.as_deref())?;
+    // Incremental rustc needs a stable output directory next to its state.
+    // Only disposable links can use a separate filesystem from the store.
+    let exports = if no_cache_binaries {
+        let root = match std::env::var_os("CORGI_SCRATCH_DIR") {
+            Some(path) if no_incremental => {
+                let path = PathBuf::from(path);
+                path.canonicalize()
+                    .with_context(|| format!("resolving CORGI_SCRATCH_DIR {}", path.display()))?
+            }
+            _ => ctx.store.root.join("tmp"),
+        };
+        Some(
+            tempfile::tempdir_in(&root).with_context(|| {
+                format!("creating binary staging directory in {}", root.display())
+            })?,
+        )
+    } else {
+        None
+    };
+    ctx.action_plans = compute_action_plans(&ctx, exports.as_ref().map(|dir| dir.path()))?;
     if ctx.remote.is_some() || test_export.is_some() {
         ctx.remote_keys = remote_cache::compute_keys(&ctx)?;
     }
@@ -12424,6 +12441,10 @@ fn compile(
             }
         }
         stage
+    } else if let Some(directory) = plan.cache_policy.export_directory() {
+        // The validated output is renamed into place before export. Keep
+        // both sides of that rename on the same filesystem.
+        directory.with_extension("rustc")
     } else {
         ctx.store.tmp_path("rustc")
     };
@@ -12436,6 +12457,8 @@ fn compile(
     fs::create_dir_all(&outdir)?;
     let scratch = if let Some(d) = incr_dir {
         d.join("tmp")
+    } else if let Some(directory) = plan.cache_policy.export_directory() {
+        directory.with_extension("scratch")
     } else {
         ctx.store.tmp_path("scratch")
     };
@@ -12454,6 +12477,11 @@ fn compile(
     }
     allowed_inputs.extend(package_inputs.paths.iter().cloned());
     let mut reads: Vec<&Path> = package_inputs.paths.iter().map(PathBuf::as_path).collect();
+    if plan.cache_policy.export_directory().is_some() && !stage_root.starts_with(&ctx.store.root) {
+        // rustc and the linker reopen their own files. Outside the store,
+        // macOS write permission does not also grant read access.
+        reads.extend([outdir.as_path(), scratch.as_path()]);
+    }
     if clippy_action {
         if let Some(conf) = &ctx.clippy_conf {
             reads.push(conf.as_path());

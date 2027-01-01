@@ -1249,19 +1249,34 @@ fn uncached_binaries_export_without_retaining_the_link() {
     let directory = TestDirectory::new("uncached-binaries");
     let workspace = directory.path.join("workspace");
     let store = directory.path.join("store");
+    let scratch = directory.path.join("scratch");
     write_read_set_workspace(&workspace);
 
     let build = || {
-        let output = invoke_corgi_with_store(
+        corgi_store_command(
             &workspace,
             "build",
-            ["-p", "app", "--bins", "--no-cache-binaries"],
+            [
+                "-p",
+                "app",
+                "--bins",
+                "--no-cache-binaries",
+                "--no-incremental",
+            ],
             &store,
-        );
-        assert_success(&output, "build an uncached binary");
+        )
+        .env("CORGI_SCRATCH_DIR", &scratch)
+        .output()
+        .unwrap()
     };
-    build();
-    build();
+    let missing = build();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains(scratch.to_str().unwrap()));
+    fs::create_dir(&scratch).unwrap();
+    for _ in 0..2 {
+        assert_success(&build(), "build an uncached binary");
+        assert!(fs::read_dir(&scratch).unwrap().next().is_none());
+    }
     let report = report_for_workspace(&store, &workspace);
     assert_unit_cache(&report, "app", "compile", "app", "hit");
     let binary = report["units"]

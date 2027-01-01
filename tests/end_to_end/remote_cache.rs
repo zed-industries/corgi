@@ -586,8 +586,21 @@ fn smoke() {
 }
 "#,
     );
-    let args = ["test", "--test", "smoke", "--no-cache-binaries"];
-    fixture.run(&args);
+    let args = [
+        "test",
+        "--test",
+        "smoke",
+        "--no-cache-binaries",
+        "--no-incremental",
+    ];
+    let scratch = tempfile::tempdir().unwrap();
+    let cold = fixture
+        .command(&args)
+        .env("CORGI_SCRATCH_DIR", scratch.path())
+        .output()
+        .unwrap();
+    assert_success(&cold, "run a harness staged outside the store");
+    assert!(fs::read_dir(scratch.path()).unwrap().next().is_none());
     let report = fixture.report();
     let package = &fixture.directory.package_name;
     let harness = report_unit(&report, package, "compile_test");
@@ -610,7 +623,7 @@ fn smoke() {
     assert_unit_cache(&report, package, "compile_test", "smoke", "not_checked");
     assert!(!marker.exists());
 
-    fixture.run(&["test", "--test", "smoke", "--no-cache-binaries", "--force"]);
+    fixture.run(&[args.as_slice(), &["--force"]].concat());
     assert!(marker.exists());
 }
 
