@@ -11,6 +11,11 @@
 //! A compiler or build script job also gets a private jobserver for its extra
 //! units: lent from the process's jobserver while the compiler uses them all,
 //! or granted by the broker while other processes leave CPUs idle.
+//!
+//! Memory limits independent starts, not CPU loans. A running compiler can
+//! still use spare cores to finish and release its memory.
+
+mod pressure;
 
 use crate::test_runner::spawn_retrying_busy;
 use anyhow::{bail, ensure, Context, Result};
@@ -631,7 +636,7 @@ pub(crate) fn run_broker(arguments: &[OsString]) -> Result<()> {
     let cpus = std::thread::available_parallelism()
         .map(|parallelism| parallelism.get())
         .unwrap_or(4);
-    serve(&listener, cpus, IDLE)?;
+    serve(&listener, cpus, IDLE, pressure::monitor(cpus))?;
     // Under the startup lock, no client can start a broker until this one is
     // gone. A client that connected after the last poll sees the connection
     // close before its greeting is answered and starts a new broker.
@@ -646,11 +651,17 @@ pub(crate) fn run_broker(arguments: &[OsString]) -> Result<()> {
 }
 
 /// Serve clients on `listener` until none has been connected for `idle`.
-fn serve(listener: &UnixListener, cpus: usize, idle: Duration) -> Result<()> {
+fn serve(
+    listener: &UnixListener,
+    cpus: usize,
+    idle: Duration,
+    mut job_limit: impl FnMut(bool) -> Option<usize>,
+) -> Result<()> {
     let mut broker = Broker::new(cpus);
     let mut connections = BTreeMap::<u64, (UnixStream, Vec<u8>)>::new();
     let mut next_connection = 0;
     let mut idle_since = Instant::now();
+    let mut next_sample = idle_since;
     loop {
         let mut descriptors = std::iter::once(listener.as_raw_fd())
             .chain(connections.values().map(|(stream, _)| stream.as_raw_fd()))
@@ -662,6 +673,11 @@ fn serve(listener: &UnixListener, cpus: usize, idle: Duration) -> Result<()> {
             .collect::<Vec<_>>();
         let timeout = if connections.is_empty() {
             idle.saturating_sub(idle_since.elapsed()).as_millis() as i32
+        } else if broker.job_limit < cpus && broker.jobs().any(|job| job.held == 0) {
+            // Only a queued start needs a wakeup for memory recovery.
+            // Otherwise the next client event is soon enough to sample.
+            let remaining = next_sample.saturating_duration_since(Instant::now());
+            remaining.as_millis() as i32 + 1
         } else {
             -1
         };
@@ -727,8 +743,14 @@ fn serve(listener: &UnixListener, cpus: usize, idle: Duration) -> Result<()> {
             connections.insert(next_connection, (stream, Vec::new()));
             next_connection += 1;
         }
+        let now = Instant::now();
         if !connections.is_empty() {
-            idle_since = Instant::now();
+            idle_since = now;
+        }
+        if now >= next_sample {
+            let idle = !broker.jobs().any(|job| job.held > 0);
+            broker.job_limit = job_limit(idle).unwrap_or(cpus);
+            next_sample = now + Duration::from_millis(250);
         }
         let messages = broker.plan();
         for (id, message) in messages {
@@ -767,25 +789,34 @@ fn peer_pid(_stream: &UnixStream) -> Option<i32> {
 /// The broker's view of every client's jobs, and its allocation policy.
 struct Broker {
     cpus: usize,
+    job_limit: usize,
     clients: BTreeMap<u64, BrokerClient>,
-    /// Request order, for first-come tie breaks.
-    requests: u64,
+    /// Shared order of requests and first grants.
+    next_order: u64,
 }
 
 struct BrokerClient {
     /// Units this client may hold: its `build.jobs`.
     cap: usize,
+    last_start: u64,
     pid: i32,
     jobs: Vec<BrokerJob>,
     /// Leaders of its running children's process groups.
     groups: BTreeSet<i32>,
 }
 
+impl BrokerClient {
+    // A backlog gets one turn, whether clients are competing for admission
+    // or waiting for a compiler to return the first CPU they need to start.
+    fn turn(&self, job: &BrokerJob) -> u64 {
+        job.request.max(self.last_start)
+    }
+}
+
 struct BrokerJob {
     id: u64,
     kind: Kind,
     request: u64,
-    admitted: bool,
     held: usize,
     target: usize,
     /// Target the client last heard.
@@ -796,8 +827,9 @@ impl Broker {
     fn new(cpus: usize) -> Broker {
         Broker {
             cpus,
+            job_limit: cpus,
             clients: BTreeMap::new(),
-            requests: 0,
+            next_order: 0,
         }
     }
 
@@ -809,6 +841,7 @@ impl Broker {
                 client,
                 BrokerClient {
                     cap,
+                    last_start: 0,
                     pid: pid.parse()?,
                     jobs: Vec::new(),
                     groups: BTreeSet::new(),
@@ -828,13 +861,12 @@ impl Broker {
                 jobs.push(BrokerJob {
                     id: id.parse()?,
                     kind,
-                    request: self.requests,
-                    admitted: false,
+                    request: self.next_order,
                     held: 0,
                     target: 0,
                     sent_target: 0,
                 });
-                self.requests += 1;
+                self.next_order += 1;
             }
             ["release", id, count] => {
                 let id = id.parse::<u64>()?;
@@ -868,38 +900,38 @@ impl Broker {
     /// holding the fewest, and within it to its narrowest compile job, so a job
     /// shrinks as others start and regrows as they end.
     fn plan(&mut self) -> Vec<(u64, String)> {
-        loop {
-            let admitted = self.jobs().filter(|job| job.admitted).count();
-            if admitted >= self.cpus {
-                break;
+        // A target can precede the first grant while compilers return tokens.
+        // Only a grant commits us to a start, even if the limit has fallen.
+        let mut admitted = 0;
+        for client in self.clients.values_mut() {
+            for job in &mut client.jobs {
+                job.target = usize::from(job.held > 0);
+                admitted += job.target;
             }
+        }
+        while admitted < self.job_limit {
             let next = self
                 .clients
                 .iter()
                 .filter_map(|(id, client)| {
-                    let running = client.jobs.iter().filter(|job| job.admitted).count();
+                    let running = client.jobs.iter().filter(|job| job.target > 0).count();
                     let (index, job) = client
                         .jobs
                         .iter()
                         .enumerate()
-                        .filter(|(_, job)| !job.admitted)
+                        .filter(|(_, job)| job.target == 0)
                         .min_by_key(|(_, job)| job.request)?;
-                    (running < client.cap).then_some(((running, job.request), *id, index))
+                    (running < client.cap).then_some(((running, client.turn(job)), *id, index))
                 })
                 .min();
             let Some((_, client, index)) = next else {
                 break;
             };
-            self.clients.get_mut(&client).unwrap().jobs[index].admitted = true;
+            self.clients.get_mut(&client).unwrap().jobs[index].target = 1;
+            admitted += 1;
         }
 
-        let mut spare = self.cpus;
-        for client in self.clients.values_mut() {
-            for job in &mut client.jobs {
-                job.target = job.admitted as usize;
-                spare = spare.saturating_sub(job.target);
-            }
-        }
+        let mut spare = self.cpus - admitted;
         while spare > 0 {
             let Some(client) = self
                 .clients
@@ -909,7 +941,7 @@ impl Broker {
                         && client
                             .jobs
                             .iter()
-                            .any(|job| job.admitted && job.kind == Kind::Compile)
+                            .any(|job| job.target > 0 && job.kind == Kind::Compile)
                 })
                 .min_by_key(|client| client.jobs.iter().map(|job| job.target).sum::<usize>())
             else {
@@ -918,7 +950,7 @@ impl Broker {
             let job = client
                 .jobs
                 .iter_mut()
-                .filter(|job| job.admitted && job.kind == Kind::Compile)
+                .filter(|job| job.target > 0 && job.kind == Kind::Compile)
                 .min_by_key(|job| job.target)
                 .unwrap();
             job.target += 1;
@@ -941,13 +973,20 @@ impl Broker {
                         .iter()
                         .enumerate()
                         .filter(|(_, job)| job.held < job.target)
-                        .map(move |(index, job)| ((job.held > 0, held, job.request), *id, index))
+                        .map(move |(index, job)| {
+                            ((job.held > 0, held, client.turn(job)), *id, index)
+                        })
                 })
                 .min()
             else {
                 break;
             };
-            let job = &mut self.clients.get_mut(&client).unwrap().jobs[index];
+            let owner = self.clients.get_mut(&client).unwrap();
+            let job = &mut owner.jobs[index];
+            if job.held == 0 {
+                owner.last_start = self.next_order;
+                self.next_order += 1;
+            }
             job.held += 1;
             free -= 1;
             *grants.entry((client, job.id)).or_default() += 1;
@@ -959,7 +998,7 @@ impl Broker {
             .collect::<Vec<_>>();
         for (id, client) in &mut self.clients {
             for job in &mut client.jobs {
-                if job.admitted && job.target != job.sent_target {
+                if job.target > 0 && job.target != job.sent_target {
                     job.sent_target = job.target;
                     messages.push((*id, format!("target {} {}", job.id, job.target)));
                 }

@@ -20,6 +20,135 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+#[test]
+fn the_burst_limit_tracks_peak_headroom_until_the_broker_is_idle() {
+    let mut peak = 0;
+    let limits = [
+        (true, 2048),
+        (false, 1024),
+        (false, 512),
+        (false, 0),
+        (false, 4096),
+        (true, 1024),
+    ]
+    .map(|(idle, mib)| {
+        let info = format!("MemFree:  0 kB\nMemAvailable:   {} kB\n", mib * 1024);
+        super::pressure::limit(16, &mut peak, idle, &info).unwrap()
+    });
+    assert_eq!(limits, [10, 10, 5, 1, 16, 5]);
+}
+
+#[test]
+fn fewer_starts_leave_spare_cpus_for_compilers() {
+    let mut broker = Broker::new(4);
+    broker.job_limit = 2;
+    broker.handle(0, "hello 4 9").unwrap();
+    for id in 0..4 {
+        broker.handle(0, &format!("job {id} compile")).unwrap();
+    }
+    assert_eq!(
+        broker.plan(),
+        vec![
+            (0, "grant 0 2".into()),
+            (0, "grant 1 2".into()),
+            (0, "target 0 2".into()),
+            (0, "target 1 2".into()),
+        ]
+    );
+}
+
+#[test]
+fn a_lower_limit_withdraws_ungranted_starts_but_not_running_jobs() {
+    let mut broker = Broker::new(4);
+    broker.handle(0, "hello 4 9").unwrap();
+    broker.handle(0, "job 0 compile").unwrap();
+    broker.plan();
+    broker.handle(0, "job 1 test").unwrap();
+    broker.plan();
+    // The test is admitted but still waiting for the compiler's spare units.
+    broker.job_limit = 1;
+    assert_eq!(broker.plan(), vec![(0, "target 0 4".into())]);
+    broker.handle(0, "release 0 1").unwrap();
+    assert_eq!(broker.plan(), vec![(0, "grant 0 1".into())]);
+    broker.handle(0, "done 0").unwrap();
+    assert_eq!(broker.plan(), vec![(0, "grant 1 1".into())]);
+}
+
+#[test]
+fn a_backlog_gets_one_turn_at_a_time_when_starts_are_scarce() {
+    let mut broker = Broker::new(4);
+    broker.job_limit = 1;
+    broker.handle(0, "hello 4 9").unwrap();
+    for id in 0..4 {
+        broker.handle(0, &format!("job {id} test")).unwrap();
+    }
+    broker.plan();
+    broker.handle(1, "hello 4 10").unwrap();
+    broker.handle(1, "job 0 test").unwrap();
+    // Client 0 was already waiting, but after its next start it's client 1's turn.
+    broker.handle(0, "done 0").unwrap();
+    assert_eq!(
+        broker.plan(),
+        vec![(0, "grant 1 1".into()), (0, "target 1 1".into())]
+    );
+    broker.handle(0, "done 1").unwrap();
+    assert_eq!(
+        broker.plan(),
+        vec![(1, "grant 0 1".into()), (1, "target 0 1".into())]
+    );
+}
+
+#[test]
+fn clients_take_turns_even_when_only_one_cpu_loan_returns() {
+    let mut broker = Broker::new(4);
+    broker.job_limit = 3;
+    broker.handle(0, "hello 4 9").unwrap();
+    broker.handle(0, "job 0 compile").unwrap();
+    broker.plan();
+    broker.handle(1, "hello 4 10").unwrap();
+    broker.handle(1, "job 0 test").unwrap();
+    broker.handle(1, "job 1 test").unwrap();
+    broker.handle(2, "hello 4 11").unwrap();
+    broker.handle(2, "job 0 test").unwrap();
+    // Both clients have a start planned, but the compiler still holds all four units.
+    broker.plan();
+    broker.handle(0, "release 0 1").unwrap();
+    assert_eq!(broker.plan(), vec![(1, "grant 0 1".into())]);
+    broker.handle(1, "done 0").unwrap();
+    assert_eq!(
+        broker.plan(),
+        vec![(2, "grant 0 1".into()), (1, "target 1 1".into())]
+    );
+}
+
+#[test]
+fn recovery_wakes_waiters_without_a_job_finishing() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("broker.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut client = BufReader::new(UnixStream::connect(&socket).unwrap());
+    client
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    client
+        .get_mut()
+        .write_all(b"hello 2 9\njob 0 test\njob 1 test\n")
+        .unwrap();
+    let broker = std::thread::spawn(move || {
+        serve(&listener, 2, Duration::from_millis(500), |idle| {
+            Some(if idle { 1 } else { 2 })
+        })
+    });
+    assert_eq!(
+        read_lines(&mut client, 5),
+        ["ok", "grant 0 1", "target 0 1", "grant 1 1", "target 1 1"]
+    );
+    drop(client);
+    broker.join().unwrap().unwrap();
+}
+
 #[test]
 fn clients_get_jobs_and_units_in_turn_not_in_request_order() {
     let mut broker = Broker::new(4);
@@ -222,7 +351,8 @@ fn start_broker(cpus: usize) -> (Staging, PathBuf, JoinHandle<Result<()>>) {
     fs::create_dir_all(&directory).unwrap();
     let socket = directory.join("broker.sock");
     let listener = UnixListener::bind(&socket).unwrap();
-    let broker = std::thread::spawn(move || serve(&listener, cpus, Duration::from_millis(500)));
+    let broker =
+        std::thread::spawn(move || serve(&listener, cpus, Duration::from_millis(500), |_| None));
     (Staging(vec![directory]), socket, broker)
 }
 
