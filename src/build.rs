@@ -4180,15 +4180,9 @@ fn ensure_zig(
         crate::zig::glibc_header_arguments(&zig_executable, &target.zig).map(|mut arguments| {
             if let Some(sysroot) = &sysroot {
                 let multiarch = crate::libraries::multiarch(&target.zig);
-                for directory in [
-                    format!("usr/include/{multiarch}"),
-                    "usr/include".to_string(),
-                ] {
-                    let directory = sysroot.root.join(directory);
-                    if directory.is_dir() {
-                        arguments.push("-idirafter".to_string());
-                        arguments.push(directory.display().to_string());
-                    }
+                for directory in crate::libraries::include_directories(&sysroot.root, multiarch) {
+                    arguments.push("-idirafter".to_string());
+                    arguments.push(directory.display().to_string());
                 }
             }
             arguments

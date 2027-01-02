@@ -269,6 +269,16 @@ pub fn library_directories(root: &Path, multiarch: &str) -> Vec<PathBuf> {
     .collect()
 }
 
+/// Debian splits headers such as OpenSSL's `opensslconf.h` out of the
+/// generic include directory into a target-specific directory.
+pub fn include_directories(root: &Path, multiarch: &str) -> Vec<PathBuf> {
+    let include = root.join("usr/include");
+    [include.join(multiarch), include]
+        .into_iter()
+        .filter(|directory| directory.is_dir())
+        .collect()
+}
+
 /// Directories holding the sysroot's `.pc` files, in search order.
 pub fn pkg_config_directories(root: &Path, multiarch: &str) -> Vec<PathBuf> {
     library_directories(root, multiarch)

@@ -10,7 +10,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 pub const VERSION: &str = "0.16.0";
-pub const DRIVER_VERSION: &str = "cargo-zigbuild-0.23.0+corgi.11";
+pub const DRIVER_VERSION: &str = "cargo-zigbuild-0.23.0+corgi.12";
 
 /// Wrapper-directory file naming the pinned C++ runtime's sysroot.
 pub const CXX_RUNTIME_FILE: &str = "cxx-runtime";
@@ -308,16 +308,21 @@ pub fn run_linker_invocation(arguments: &[std::ffi::OsString]) -> Result<()> {
             }
             if links {
                 std::env::set_current_dir("/").context("changing Zig linker working directory")?;
+            }
+            if let Ok(sysroot) =
+                std::fs::read_to_string(wrapper_directory.join(crate::pkg_config::SYSROOT_FILE))
+            {
+                let root = Path::new(&sysroot);
+                let multiarch = crate::libraries::multiarch(&target);
+                for directory in crate::libraries::include_directories(root, multiarch) {
+                    args.push("-idirafter".to_string());
+                    args.push(directory.display().to_string());
+                }
                 // Declared libraries resolve `-l` from the pinned sysroot.
                 // They follow the caller's own search paths, so a library a
                 // build script compiled into OUT_DIR still wins.
-                if let Ok(sysroot) =
-                    std::fs::read_to_string(wrapper_directory.join(crate::pkg_config::SYSROOT_FILE))
-                {
-                    library_directories = crate::libraries::library_directories(
-                        Path::new(&sysroot),
-                        crate::libraries::multiarch(&target),
-                    );
+                if links {
+                    library_directories = crate::libraries::library_directories(root, multiarch);
                 }
             }
         }
