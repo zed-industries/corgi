@@ -1330,6 +1330,52 @@ fn main() {{
 }
 
 #[test]
+fn remote_test_results_require_matching_runtime_inputs() {
+    let fixture = Fixture::new("remote-runtime");
+    let package = &fixture.directory.package_name;
+    fixture.write(
+        "corgi.toml",
+        &format!(
+            "[cache]\nread-url = '{}/read'\n[test-inputs]\n{package} = ['golden']\n[test-environment]\n'*' = ['CORGI_RUNTIME_VALUE']\n",
+            fixture.remote.url
+        ),
+    );
+    fixture.write("golden", "before");
+    fixture.write(
+        "tests/runtime.rs",
+        r#"#[test]
+fn runtime() {
+    assert_eq!(std::fs::read_to_string("golden").unwrap(), "before");
+    assert_eq!(std::env::var("CORGI_RUNTIME_VALUE").unwrap(), "expected-value");
+}
+"#,
+    );
+    let run = |value: &str, upload: bool| {
+        let mut args = vec!["test", "--test", "runtime", "--no-cache-binaries"];
+        if upload {
+            args.push("--upload");
+        }
+        fixture
+            .command(&args)
+            .env("CORGI_RUNTIME_VALUE", value)
+            .output()
+            .unwrap()
+    };
+    assert_success(&run("expected-value", true), "seed test result");
+    let (_, record) = fixture.remote.record(|r| r["spec"]["action"] == "test_run");
+    assert!(!record.to_string().contains("expected-value"));
+    fixture.clear_results();
+    assert_success(&run("expected-value", false), "restore test result");
+    assert_eq!(
+        report_unit(&fixture.report(), package, "test_run")["cache"]["probe"],
+        "remote"
+    );
+    assert_failure(&run("different", false), "environment changed");
+    fixture.write("golden", "after");
+    assert_failure(&run("expected-value", false), "fixture changed");
+}
+
+#[test]
 fn remote_test_action_lifecycle() {
     let fixture = Fixture::new("remote-tests");
     fixture.write(

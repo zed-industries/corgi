@@ -4792,6 +4792,73 @@ fn gamma_skipped() {
 }
 
 #[test]
+fn runtime_inputs_invalidate_only_test_results() {
+    let directory = TestDirectory::new("test-inputs");
+    let root = &directory.path;
+    let name = &directory.package_name;
+    let store = shared_store(&directory);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2024'\n"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+        #[test]
+        fn record() {
+            let value = std::env::var("CORGI_RUNTIME_VALUE").unwrap_or("missing".into());
+            let data = std::fs::read_to_string("data/a").unwrap();
+            std::fs::write("marker", format!("{value}:{data}")).unwrap();
+        }
+    "#,
+    )
+    .unwrap();
+    let config = root.join("corgi.toml");
+    fs::write(&config, format!("[test-inputs]\n{name} = ['data/*']\n[test-environment]\n{name} = ['CORGI_RUNTIME_VALUE']\n")).unwrap();
+    let run = |value: Option<&str>, expected: Option<&str>| {
+        let mut command = corgi_command();
+        command
+            .args(["test", "-C"])
+            .arg(root)
+            .env("CORGI_STORE", &store)
+            .env_remove("CORGI_RUNTIME_VALUE");
+        if let Some(value) = value {
+            command.env("CORGI_RUNTIME_VALUE", value);
+        }
+        let output = command.output().unwrap();
+        assert_success(&output, "runtime inputs");
+        let marker = root.join("marker");
+        if let Some(expected) = expected {
+            assert_eq!(fs::read_to_string(&marker).unwrap(), expected);
+            fs::remove_file(marker).unwrap();
+        } else {
+            assert!(!marker.exists(), "expected a cached test pass");
+        }
+        String::from_utf8(output.stderr).unwrap()
+    };
+
+    fs::write(root.join("data/a"), "first").unwrap();
+    run(None, Some("missing:first"));
+    fs::write(root.join("unrelated"), "ignored").unwrap();
+    run(None, None);
+    fs::write(root.join("data/a"), "second").unwrap();
+    assert!(!run(None, Some("missing:second")).contains("Compiled "));
+    fs::write(root.join("data/b"), "second").unwrap();
+    run(None, Some("missing:second"));
+    fs::rename(root.join("data/b"), root.join("data/c")).unwrap();
+    run(None, Some("missing:second"));
+    assert!(!run(Some(""), Some(":second")).contains("Compiled "));
+    run(Some("override"), Some("override:second"));
+    run(Some("override"), None);
+    fs::write(&config, format!("[test]\nuncached = ['{name}']\n")).unwrap();
+    run(None, Some("missing:second"));
+    run(None, Some("missing:second"));
+}
+
+#[test]
 fn cached_tests_report_the_test_count_and_no_cache_runs_them_again() {
     let directory = TestDirectory::new("cached-test-count");
     let store = shared_store(&directory);

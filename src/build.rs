@@ -534,6 +534,9 @@ impl UnitResult {
 }
 
 struct TestOptions {
+    inputs: ExtraInputs,
+    environment: BTreeMap<String, BTreeSet<String>>,
+    policy: TestPolicy,
     deferred: Option<crate::test_runner::ExecutionTarget>,
     filters: Vec<String>,
     arguments: Vec<String>,
@@ -1784,6 +1787,8 @@ enum ActionSpec {
 struct TestRunActionSpec {
     tool: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     deferred: Option<crate::test_runner::ExecutionTarget>,
     dependencies: Vec<PlannedActionDependency>,
     filters: Vec<String>,
@@ -2168,10 +2173,20 @@ fn compute_action_plans(ctx: &Ctx, export_only: Option<&Path>) -> Result<Vec<Act
             ctx.target.clone().unwrap_or_else(|| ctx.host.clone())
         };
         let (mut spec, declared_environment) = if matches!(unit.kind, Kind::TestRun) {
+            let deferred = ctx.test_options.execution_target(unit, &ctx.host).cloned();
+            let runtime_hash =
+                ctx.test_options
+                    .runtime_hash(unit.pkg, &package.name, &ctx.config_env)?;
+            anyhow::ensure!(
+                deferred.is_none() || (runtime_hash.is_none() && !ctx.test_options.policy.uncached.contains(&package.name)),
+                "cannot export tests for {}: the shard runner cannot honor local test inputs or policy",
+                package.name
+            );
             (
                 ActionSpec::TestRun(TestRunActionSpec {
                     tool: TOOL_VERSION.to_string(),
-                    deferred: ctx.test_options.execution_target(unit, &ctx.host).cloned(),
+                    runtime_hash,
+                    deferred,
                     dependencies,
                     filters: ctx.test_options.filters.clone(),
                     arguments: ctx.test_options.arguments.clone(),
@@ -2444,7 +2459,9 @@ fn compute_action_plans(ctx: &Ctx, export_only: Option<&Path>) -> Result<Vec<Act
             incremental_dir,
             cache_policy: if !matches!(unit.kind, Kind::TestRun) {
                 CachePolicy::Use
-            } else if !ctx.test_options.canonical() {
+            } else if !ctx.test_options.canonical()
+                || ctx.test_options.policy.uncached.contains(&package.name)
+            {
                 CachePolicy::Bypass
             } else if ctx.test_options.force {
                 CachePolicy::Refresh
@@ -2720,6 +2737,72 @@ struct CorgiToml {
     /// be covered too and crate manifests stay untouched.
     #[serde(default, rename = "extra-inputs")]
     extra_inputs: ExtraInputDeclarations,
+    #[serde(default, rename = "test-inputs")]
+    test_inputs: ExtraInputDeclarations,
+    #[serde(default, rename = "test-environment")]
+    test_environment: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    test: TestPolicy,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestPolicy {
+    #[serde(default)]
+    uncached: BTreeSet<String>,
+    #[serde(default)]
+    serial: BTreeSet<String>,
+}
+
+impl TestOptions {
+    /// Hash runtime inputs separately from the harness. In particular, never
+    /// serialize inherited environment values into action records or reports.
+    fn runtime_hash(
+        &self,
+        index: usize,
+        package: &str,
+        defaults: &[(String, String)],
+    ) -> Result<Option<String>> {
+        let files = self.inputs.for_package(index);
+        let names: BTreeSet<_> = ["*", package]
+            .into_iter()
+            .filter_map(|key| self.environment.get(key))
+            .flatten()
+            .collect();
+        let serial = self.policy.serial.contains(package);
+        if files.is_empty() && names.is_empty() && !serial {
+            return Ok(None);
+        }
+        let digests = files
+            .iter()
+            .map(|input| Ok((&input.label, crate::store::sha256_file(&input.path)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut environment = Vec::new();
+        for name in names {
+            anyhow::ensure!(
+                !name.is_empty()
+                    && !name.contains(['=', '\0'])
+                    && !name.eq_ignore_ascii_case("PATH")
+                    && !name.starts_with("CARGO_BIN_EXE_"),
+                "invalid or managed test-environment variable `{name}` for {package}"
+            );
+            let value = std::env::var_os(name).or_else(|| {
+                defaults
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.into())
+            });
+            environment.push((
+                name,
+                value.map(|value| sha256_hex(value.as_encoded_bytes())),
+            ));
+        }
+        Ok(Some(sha256_hex(&serde_json::to_vec(&(
+            digests,
+            environment,
+            serial,
+        ))?)))
+    }
 }
 
 impl CorgiToml {
@@ -7439,6 +7522,16 @@ fn build_inner(
         units.iter().map(|unit| unit.pkg),
         Path::new(&workspace_root),
     )?;
+    let test_inputs = ExtraInputs::resolve(
+        &corgi_toml.test_inputs,
+        &meta.packages,
+        units
+            .iter()
+            .filter(|unit| matches!(unit.kind, Kind::TestRun))
+            .map(|unit| unit.pkg),
+        Path::new(&workspace_root),
+    )
+    .context("resolving [test-inputs]")?;
     let deferred = test_export
         .as_ref()
         .map(|export| crate::test_runner::ExecutionTarget {
@@ -7511,6 +7604,9 @@ fn build_inner(
             .transpose()?,
         remote_keys: Vec::new(),
         test_options: TestOptions {
+            inputs: test_inputs,
+            environment: corgi_toml.test_environment,
+            policy: corgi_toml.test,
             deferred,
             filters: test_filters.clone(),
             arguments: exec_args.clone(),
@@ -9200,7 +9296,16 @@ fn run_test_action(
         filters: &filters,
         arguments: &spec.arguments,
         timeout: ctx.test_options.timeout,
-        jobs: ctx.jobs,
+        jobs: if ctx
+            .test_options
+            .policy
+            .serial
+            .contains(&ctx.meta.packages[unit.pkg].name)
+        {
+            1
+        } else {
+            ctx.jobs
+        },
         verbose: ctx.verbose,
         captures: captures.path(),
     };
@@ -9591,6 +9696,7 @@ fn planned_report_key_inputs(
     match &action.spec {
         ActionSpec::TestRun(spec) => Ok(crate::report::ActionKeyInputs::TestRun(
             crate::report::TestRunKeyInputs {
+                runtime_hash: spec.runtime_hash.clone(),
                 dependencies: spec
                     .dependencies
                     .iter()

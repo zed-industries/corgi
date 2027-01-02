@@ -371,6 +371,8 @@ pub enum ActionKeyInputs {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TestRunKeyInputs {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_hash: Option<String>,
     pub dependencies: Vec<String>,
     pub filters: Vec<String>,
     pub arguments: Vec<String>,
